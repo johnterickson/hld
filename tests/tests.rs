@@ -344,3 +344,92 @@ fn symlinking() {
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
 }
+
+#[test]
+fn no_cache_glob_skips_cache_setup() {
+    // seed a cache with a large number of entries via a warm-up run
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let files = (0..200)
+        .map(|i| {
+            let f = tmp.child(format!("f{i:03}.txt"));
+            f.write_str(&lipsum(10 + i)).unwrap();
+            f
+        })
+        .collect::<Vec<_>>();
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        tmp.child("*"),
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stderr(contains("saving updated cache"));
+
+    cache_path.assert(exists());
+
+    // make some entries stale so a pruning run would rewrite the cache
+    for f in files.iter().take(20) {
+        fs::remove_file(f.path()).unwrap();
+    }
+
+    // the warm-up run leaves a lock file behind; remove it so we can assert
+    // that the no-cache run does not recreate it
+    let lock_path = cache_dir.child("digests.lock");
+    lock_path.assert(exists());
+    fs::remove_file(lock_path.path()).unwrap();
+
+    let cache_before = fs::read(cache_path.path()).unwrap();
+
+    // a no-cache run must not create the lock file nor touch the cache
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache-path",
+        cache_path,
+        tmp.child("*")
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(contains("reading cache").not())
+    .stderr(contains("saving updated cache").not());
+
+    lock_path.assert(missing());
+    let cache_after = fs::read(cache_path.path()).unwrap();
+    assert_eq!(cache_before, cache_after);
+}
+
+#[test]
+fn clear_cache_without_cache_glob_preserves_behavior() {
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str(&lipsum(100)).unwrap();
+
+    cache_path.assert(missing());
+
+    // with --clear-cache and no cache globs, today's behavior is preserved:
+    // the cache dir is created and the lock file is created (no clearing
+    // happens and nothing is written)
+    hld!(
+        "--log-level",
+        "debug",
+        "--clear-cache",
+        "--cache-path",
+        cache_path,
+        tmp.child("*")
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(contains("saving updated cache").not());
+
+    cache_dir.child("digests.lock").assert(exists());
+    cache_path.assert(missing());
+}
