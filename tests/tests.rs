@@ -110,11 +110,15 @@ fn unreadable_file() {
     // set up the test dir
     let tmp = assert_fs::TempDir::new().unwrap();
     let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    // two files sharing a size, so the size filter still selects them for
+    // hashing and the unreadable one surfaces its error
     foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
 
     fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(tmp.child("*.txt"))
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
@@ -343,4 +347,98 @@ fn symlinking() {
         fs::read_link(foo.path()).unwrap_or(foo.path().to_path_buf()),
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
+}
+
+#[test]
+fn unique_sizes_are_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let a = tmp.child("a.txt");
+    let b = tmp.child("b.txt");
+    let c = tmp.child("c.txt");
+    // three files, each of a distinct size: none of them can have a duplicate
+    a.write_str("aaa").unwrap();
+    b.write_str("bbbbb").unwrap();
+    c.write_str("cccccccc").unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        // a size owned by a single inode is never digested
+        .stderr(contains("computing digest").not());
+
+    // and nothing was linked
+    assert_ne!(inos(&a), inos(&b));
+    assert_ne!(inos(&b), inos(&c));
+}
+
+#[test]
+fn duplicate_pair_found_among_unique_sizes() {
+    let _cache_dir = setup_cache_dir();
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let content = lipsum(50);
+    let dup1 = tmp.child("a_dup.txt");
+    let dup2 = tmp.child("b_dup.txt");
+    dup1.write_str(&content).unwrap();
+    dup2.write_str(&content).unwrap();
+    // a decoy of a unique size, which is never hashed
+    let uniq = tmp.child("c_unique.txt");
+    let uniq_content = format!("{content}!");
+    uniq.write_str(&uniq_content).unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!("computing digest of {}", uniq.path().display())).not()
+                .and(contains(format!(
+                    "computing digest of {}",
+                    dup1.path().display()
+                )))
+                .and(contains(format!(
+                    "computing digest of {}",
+                    dup2.path().display()
+                ))),
+        );
+
+    // the duplicate pair is still found and linked
+    assert_eq!(inos(&dup1), inos(&dup2));
+}
+
+#[test]
+fn hardlink_farm_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let content = lipsum(50);
+    // a farm of three hard links pointing at the same inode
+    let base = tmp.child("base.txt");
+    base.write_str(&content).unwrap();
+    let link1 = tmp.child("link1.txt");
+    let link2 = tmp.child("link2.txt");
+    fs::hard_link(base.path(), link1.path()).unwrap();
+    fs::hard_link(base.path(), link2.path()).unwrap();
+    assert_eq!(inos(&base), inos(&link1));
+    assert_eq!(inos(&base), inos(&link2));
+    // a second inode of the same size, so the farm is a size-collision
+    // candidate and its inode group actually gets hashed
+    let other = tmp.child("other.txt");
+    other.write_str(&content).unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            // the shared inode is hashed once, through its first occurrence
+            contains(format!("computing digest of {}", base.path().display()))
+                // the other hard links reuse that digest and are not hashed
+                .and(
+                    contains(format!("computing digest of {}", link1.path().display())).not(),
+                )
+                .and(
+                    contains(format!("computing digest of {}", link2.path().display())).not(),
+                ),
+        );
 }
