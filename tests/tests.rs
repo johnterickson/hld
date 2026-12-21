@@ -104,6 +104,51 @@ fn dryrun() {
 }
 
 #[test]
+fn no_cache_globs_skip_cache_setup() {
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_dir.child("digests.lock");
+    let cache = (0..20_000)
+        .map(|i| (tmp.path().join(format!("missing-{i}")), blake3::hash(b"")))
+        .collect::<std::collections::HashMap<_, _>>();
+    let serialized = bincode::serialize(&cache).unwrap();
+    fs::write(cache_path.path(), &serialized).unwrap();
+
+    hld!("--cache-path", cache_path, tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty());
+
+    assert_eq!(fs::read(cache_path.path()).unwrap(), serialized);
+    lock_path.assert(missing());
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn clear_cache_without_cache_globs_preserves_existing_behaviour() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_dir.child("digests.lock");
+    let cache = std::collections::HashMap::from([(tmp.path().join("missing"), blake3::hash(b""))]);
+    let serialized = bincode::serialize(&cache).unwrap();
+    fs::write(cache_path.path(), &serialized).unwrap();
+
+    hld!("--clear-cache", "--cache-path", cache_path)
+        .success()
+        .stdout(is_empty());
+
+    assert_eq!(fs::read(cache_path.path()).unwrap(), serialized);
+    lock_path.assert(exists());
+}
+
+#[test]
 fn unreadable_file() {
     let _cache_dir = setup_cache_dir();
     let lorem_ipsum = lipsum(100);
