@@ -110,17 +110,118 @@ fn unreadable_file() {
     // set up the test dir
     let tmp = assert_fs::TempDir::new().unwrap();
     let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
     foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
 
     fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(foo, bar)
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
             "error: {}: Permission denied (os error 13)",
             foo.path().display()
         )));
+}
+
+#[test]
+fn unique_size_files_are_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let a = tmp.child("a.txt");
+    let b = tmp.child("b.txt");
+    let c = tmp.child("c.txt");
+    a.write_str(&"a".repeat(10)).unwrap();
+    b.write_str(&"b".repeat(20)).unwrap();
+    c.write_str(&"c".repeat(30)).unwrap();
+
+    hld!(tmp.child("*.txt"), "--log-level", "debug")
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("debug: computing digest of ").not()),
+        );
+}
+
+#[test]
+fn duplicate_pair_found_while_unique_size_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    let unique = tmp.child("unique.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+    unique.write_str(&"z".repeat(lorem_ipsum.len() + 1)).unwrap();
+
+    hld!(tmp.child("*.txt"), "--log-level", "debug")
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!(
+                "{} saved in the deduplication of 1 files",
+                pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+            ))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                foo.path().display()
+            )))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                bar.path().display()
+            )))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                unique.path().display()
+            )).not()),
+        );
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&unique));
+}
+
+#[test]
+fn hardlink_farm_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let farm_a = tmp.child("farm_a.txt");
+    let farm_b = tmp.child("farm_b.txt");
+    let farm_c = tmp.child("farm_c.txt");
+    let other = tmp.child("other.txt");
+    farm_a.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(farm_a.path(), farm_b.path()).unwrap();
+    fs::hard_link(farm_a.path(), farm_c.path()).unwrap();
+    other.write_str(&"z".repeat(lorem_ipsum.len())).unwrap();
+
+    assert_eq!(inos(&farm_a), inos(&farm_b));
+    assert_eq!(inos(&farm_a), inos(&farm_c));
+    assert_ne!(inos(&farm_a), inos(&other));
+
+    hld!(tmp.child("*.txt"), "--log-level", "debug")
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!(
+                "debug: computing digest of {}",
+                farm_a.path().display()
+            ))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                farm_b.path().display()
+            )).not())
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                farm_c.path().display()
+            )).not())
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                other.path().display()
+            ))),
+        );
 }
 
 #[test]
