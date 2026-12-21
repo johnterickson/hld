@@ -110,16 +110,20 @@ fn unreadable_file() {
     // set up the test dir
     let tmp = assert_fs::TempDir::new().unwrap();
     let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
     foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
 
-    fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
+    // Same size as foo, so bar is a hash candidate and the
+    // permission error must still propagate.
+    fs::set_permissions(bar.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(tmp.child("*.txt"))
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
             "error: {}: Permission denied (os error 13)",
-            foo.path().display()
+            bar.path().display()
         )));
 }
 
@@ -343,4 +347,169 @@ fn symlinking() {
         fs::read_link(foo.path()).unwrap_or(foo.path().to_path_buf()),
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
+}
+
+#[test]
+fn unique_sizes_are_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("a.txt").write_str("x").unwrap();
+    tmp.child("b.txt").write_str("yy").unwrap();
+    tmp.child("c.txt").write_str("zzz").unwrap();
+    tmp.child("d.txt").write_str("wwww").unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("computing digest").not()),
+        );
+}
+
+#[test]
+fn only_size_colliding_files_are_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let unique_small = tmp.child("a.txt");
+    let dup1 = tmp.child("b.txt");
+    let dup2 = tmp.child("c.txt");
+    let unique_large = tmp.child("d.txt");
+    unique_small.write_str("x").unwrap();
+    dup1.write_str("duplicate content").unwrap();
+    dup2.write_str("duplicate content").unwrap();
+    unique_large
+        .write_str("a much longer unique file content")
+        .unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!(
+                "{} saved in the deduplication of 1 files",
+                pretty_bytes::converter::convert("duplicate content".len() as f64)
+            ))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                dup1.path().display()
+            )))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                dup2.path().display()
+            )))
+            .and(
+                contains(format!(
+                    "debug: computing digest of {}",
+                    unique_small.path().display()
+                ))
+                .not(),
+            )
+            .and(
+                contains(format!(
+                    "debug: computing digest of {}",
+                    unique_large.path().display()
+                ))
+                .not(),
+            ),
+        );
+
+    assert_eq!(inos(&dup1), inos(&dup2));
+    assert_ne!(inos(&unique_small), inos(&dup1));
+    assert_ne!(inos(&unique_large), inos(&dup1));
+}
+
+#[test]
+fn same_size_different_content_is_not_deduplicated() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str("aaaa").unwrap();
+    bar.write_str("bbbb").unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains(format!(
+                    "debug: computing digest of {}",
+                    foo.path().display()
+                )))
+                .and(contains(format!(
+                    "debug: computing digest of {}",
+                    bar.path().display()
+                ))),
+        );
+
+    assert_ne!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn hardlink_farm_is_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let first = tmp.child("a.txt");
+    let second = tmp.child("b.txt");
+    let third = tmp.child("c.txt");
+    let other = tmp.child("d.txt");
+    first.write_str("farm content").unwrap();
+    fs::hard_link(first.path(), second.path()).unwrap();
+    fs::hard_link(first.path(), third.path()).unwrap();
+    other.write_str("farm content").unwrap();
+
+    assert_eq!(inos(&first), inos(&second));
+    assert_eq!(inos(&first), inos(&third));
+    assert_ne!(inos(&first), inos(&other));
+
+    let output = hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("3 files"))
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    // One digest for the farm inode (its first path) and one for
+    // the distinct duplicate inode; never for b.txt or c.txt.
+    assert_eq!(stderr.matches("computing digest").count(), 2, "{stderr}");
+    assert!(stderr.contains(&format!(
+        "debug: computing digest of {}",
+        first.path().display()
+    )));
+    assert!(stderr.contains(&format!(
+        "debug: computing digest of {}",
+        other.path().display()
+    )));
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        second.path().display()
+    )));
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        third.path().display()
+    )));
+
+    assert_eq!(inos(&first), inos(&other));
+}
+
+#[test]
+fn hardlink_farm_alone_is_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let first = tmp.child("a.txt");
+    let second = tmp.child("b.txt");
+    first.write_str("farm content").unwrap();
+    fs::hard_link(first.path(), second.path()).unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("computing digest").not()),
+        );
+
+    assert_eq!(inos(&first), inos(&second));
 }
