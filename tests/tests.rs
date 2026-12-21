@@ -10,6 +10,7 @@ use predicates::prelude::predicate::str::*;
 use predicates::prelude::*;
 use std::fs;
 use std::fs::Permissions;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::string::ToString;
@@ -64,6 +65,119 @@ fn deduplication() {
         )));
 
     assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn already_linked_files_report_no_savings() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(foo.path(), bar.path()).unwrap();
+
+    assert_eq!(inos(&foo), inos(&bar));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn rerun_reports_no_savings() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn dryrun_counts_only_links_that_would_be_performed() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("a.txt");
+    let bar = tmp.child("b.txt");
+    let linked = tmp.child("c.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(foo.path(), linked.path()).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+    assert_eq!(inos(&foo), inos(&linked));
+
+    hld!(tmp.child("*.txt"), "--dry-run")
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_ne!(inos(&foo), inos(&bar));
+    assert_eq!(inos(&foo), inos(&linked));
+}
+
+#[test]
+fn hardlink_preserves_source_attributes() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let source = tmp.child("a-source.txt");
+    let destination = tmp.child("z-destination.txt");
+    source.write_str(&lorem_ipsum).unwrap();
+    destination.write_str(&lorem_ipsum).unwrap();
+    fs::set_permissions(source.path(), Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(destination.path(), Permissions::from_mode(0o600)).unwrap();
+    filetime::set_file_mtime(
+        source.path(),
+        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+    )
+    .unwrap();
+    filetime::set_file_mtime(
+        destination.path(),
+        filetime::FileTime::from_unix_time(1_500_000_000, 0),
+    )
+    .unwrap();
+    let source_metadata = fs::metadata(source.path()).unwrap();
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    let linked_metadata = fs::metadata(source.path()).unwrap();
+    assert_eq!(linked_metadata.mtime(), source_metadata.mtime());
+    assert_eq!(
+        linked_metadata.permissions().mode(),
+        source_metadata.permissions().mode()
+    );
+    assert_eq!(inos(&source), inos(&destination));
 }
 
 #[test]

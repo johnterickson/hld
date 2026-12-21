@@ -100,6 +100,14 @@ For example: `hld "target/*" --cache "stable/*" --dry-run` only show how many
 files would be deduplicated and how much space would be saved, but actually
 does nothing.
 
+#### hardlink attributes
+
+With the default `hardlink` strategy, the first file in each duplicate group is
+authoritative: its modification time and permissions are not overwritten with
+those of a destination. The `symlink` and `reflink` strategies still restore
+destination attributes because they create a new inode; permission restoration
+follows symlinks.
+
 #### log level
 
 The amount of output displayed by `hld` can be controlled by the `--log-level`
