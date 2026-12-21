@@ -106,21 +106,90 @@ fn dryrun() {
 #[test]
 fn unreadable_file() {
     let _cache_dir = setup_cache_dir();
-    let lorem_ipsum = lipsum(100);
-    // set up the test dir
+    // set up the test dir: foo has the same size as bar so its inode is a
+    // digest candidate, and its digest cannot be skipped
     let tmp = assert_fs::TempDir::new().unwrap();
     let foo = tmp.child("foo.txt");
-    foo.write_str(&lorem_ipsum).unwrap();
+    let bar = tmp.child("bar.txt");
+    foo.write_str("unreadable").unwrap();
+    bar.write_str("readable!!").unwrap();
 
     fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(tmp.child("*.txt"))
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
             "error: {}: Permission denied (os error 13)",
             foo.path().display()
         )));
+}
+
+#[test]
+fn unique_sizes_are_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    // set up the test dir with files of distinct sizes
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("foo.txt").write_str(&"a".repeat(100)).unwrap();
+    tmp.child("bar.txt").write_str(&"b".repeat(200)).unwrap();
+    tmp.child("baz.txt").write_str(&"c".repeat(300)).unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("computing digest").not()
+                .and(contains("0 B saved in the deduplication of 0 files")),
+        );
+}
+
+#[test]
+fn hardlink_farm_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir: a farm of hardlinks (one inode) plus a distinct
+    // file of the same size and content
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let farm = tmp.child("aaa.txt");
+    let farm1 = tmp.child("bbb.txt");
+    let farm2 = tmp.child("ccc.txt");
+    let other = tmp.child("ddd.txt");
+    farm.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(farm.path(), farm1.path()).unwrap();
+    fs::hard_link(farm.path(), farm2.path()).unwrap();
+    other.write_str(&lorem_ipsum).unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!("debug: computing digest of {}", farm.path().display()))
+                .count(1)
+                .and(
+                    contains(format!(
+                        "debug: computing digest of {}",
+                        other.path().display()
+                    ))
+                    .count(1),
+                )
+                .and(contains(format!(
+                    "debug: computing digest of {}",
+                    farm1.path().display()
+                ))
+                .not())
+                .and(contains(format!(
+                    "debug: computing digest of {}",
+                    farm2.path().display()
+                ))
+                .not())
+                .and(contains(format!(
+                    "debug: hardlinking {} and {}",
+                    farm.path().display(),
+                    other.path().display()
+                ))),
+        );
+
+    assert_eq!(inos(&farm), inos(&other));
 }
 
 #[test]
