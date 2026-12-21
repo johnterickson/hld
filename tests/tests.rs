@@ -289,6 +289,104 @@ fn clear_cache() {
 }
 
 #[test]
+fn no_cache_setup_without_cache_globs() {
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    // pre-seed a cache with many entries, one of which will become dead
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_dir.child("digests.lock");
+    let seed = tmp.child("seed");
+    seed.mkdir_all().unwrap();
+    for i in 0..20 {
+        seed.child(format!("seed{i}.txt"))
+            .write_str(&format!("unique seed content number {i}"))
+            .unwrap();
+    }
+    let dead = seed.child("dead.txt");
+    dead.write_str("this entry will be pruned").unwrap();
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        seed.child("*.txt"),
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(contains("debug: saving updated cache"));
+    cache_path.assert(exists());
+    lock_path.assert(exists());
+
+    // remove the lock file and a cached file: a run that reads and prunes the
+    // cache would notice the dead entry and rewrite the cache file
+    fs::remove_file(lock_path.path()).unwrap();
+    fs::remove_file(dead.path()).unwrap();
+
+    // a run without --cache must not create the lock file, nor read or prune
+    // the cache, while still deduplicating the provided files
+    hld!(
+        "--log-level",
+        "debug",
+        tmp.child("*.txt"),
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        ))
+        .and(contains("debug: reading cache").not())
+        .and(contains("debug: saving updated cache").not()),
+    );
+
+    lock_path.assert(missing());
+    cache_path.assert(exists());
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn clear_cache_without_cache_globs() {
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_dir.child("digests.lock");
+
+    cache_path.assert(missing());
+    lock_path.assert(missing());
+
+    // --clear-cache without --cache keeps today's behaviour: the cache dir and
+    // the lock file are still created, although there is nothing to clear
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache-path",
+        cache_path,
+        "--clear-cache"
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains("0 B saved in the deduplication of 0 files")
+            .and(contains("debug: reading cache").not())
+            .and(contains("debug: saving updated cache").not()),
+    );
+
+    lock_path.assert(exists());
+    cache_path.assert(missing());
+}
+
+#[test]
 fn recursive() {
     let _cache_dir = setup_cache_dir();
     let lorem_ipsum = lipsum(100);
