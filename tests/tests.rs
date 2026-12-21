@@ -110,11 +110,13 @@ fn unreadable_file() {
     // set up the test dir
     let tmp = assert_fs::TempDir::new().unwrap();
     let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
     foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
 
     fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(tmp.child("*.txt"))
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
@@ -140,6 +142,45 @@ fn no_deduplication_different_files() {
         .stderr(contains("0 B saved in the deduplication of 0 files"));
 
     assert_ne!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn unique_sizes_are_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str("a").unwrap();
+    bar.write_str("bb").unwrap();
+
+    hld!(tmp.child("*.txt"), "--log-level", "debug")
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("computing digest").not());
+}
+
+#[test]
+fn hardlink_farm_is_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let hardlink = tmp.child("foo-hardlink.txt");
+    let bar = tmp.child("bar.txt");
+    let contents = lipsum(100);
+    foo.write_str(&contents).unwrap();
+    bar.write_str(&contents).unwrap();
+    fs::hard_link(foo.path(), hardlink.path()).unwrap();
+
+    assert_eq!(inos(&foo), inos(&hardlink));
+    assert_ne!(inos(&foo), inos(&bar));
+
+    let assert = hld!(tmp.child("*.txt"), "--log-level", "debug", "--dry-run").success();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert_eq!(
+        stderr.matches("debug: computing digest").count(),
+        2,
+        "{stderr}"
+    );
 }
 
 #[test]
