@@ -8,8 +8,10 @@ use lipsum::lipsum;
 use predicates::prelude::predicate::path::*;
 use predicates::prelude::predicate::str::*;
 use predicates::prelude::*;
+use std::collections::HashMap;
 use std::fs;
 use std::fs::Permissions;
+use std::path::PathBuf;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::string::ToString;
@@ -286,6 +288,153 @@ fn clear_cache() {
         ))
         .and(contains("debug: saving updated cache")),
     );
+}
+
+#[test]
+fn no_cache_globs_skips_cache_setup_and_pruning() {
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_path.path().with_extension("lock");
+
+    // Seed a large cache containing entries for paths that no longer exist.
+    let mut seeded: HashMap<PathBuf, blake3::Hash> = HashMap::new();
+    for i in 0..20_000 {
+        seeded.insert(
+            PathBuf::from(format!("/nonexistent/stale/{i}")),
+            blake3::hash(format!("stale-{i}").as_bytes()),
+        );
+    }
+    let output_file = fs::File::create(cache_path.path()).unwrap();
+    bincode::serialize_into(&output_file, &seeded).unwrap();
+    let before = fs::read(cache_path.path()).unwrap();
+    assert!(!lock_path.exists());
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache-path",
+        cache_path,
+        tmp.child("*.txt")
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains("debug: computing digest of")
+            .and(contains("debug: reading cache").not())
+            .and(contains("debug: saving updated cache").not()),
+    );
+
+    // No lock file is created and the pre-seeded cache is neither pruned nor rewritten.
+    assert!(!lock_path.exists());
+    assert_eq!(fs::read(cache_path.path()).unwrap(), before);
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn no_cache_globs_does_not_create_cache_dir_or_lock() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str(&lipsum(100)).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_parent = cache_dir.child("missing");
+    let cache_path = cache_parent.child("digests");
+    let lock_path = cache_path.path().with_extension("lock");
+
+    hld!(
+        "--cache-path",
+        cache_path,
+        tmp.child("*.txt")
+    )
+    .success();
+
+    assert!(!cache_parent.path().exists());
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn clear_cache_without_cache_globs_preserves_existing_behaviour() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str(&lipsum(100)).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_path.path().with_extension("lock");
+
+    let mut seeded: HashMap<PathBuf, blake3::Hash> = HashMap::new();
+    seeded.insert(PathBuf::from("/nonexistent/stale"), blake3::hash(b"stale"));
+    let output_file = fs::File::create(cache_path.path()).unwrap();
+    bincode::serialize_into(&output_file, &seeded).unwrap();
+    let before = fs::read(cache_path.path()).unwrap();
+    assert!(!lock_path.exists());
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache-path",
+        cache_path,
+        "--clear-cache",
+        tmp.child("*.txt")
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains("debug: computing digest of")
+            .and(contains("debug: reading cache").not())
+            .and(contains("debug: saving updated cache").not()),
+    );
+
+    // Today's behaviour with --clear-cache and no cache globs: cache setup
+    // still creates and locks the lock file, but the cache file is not rewritten.
+    assert!(lock_path.exists());
+    assert_eq!(fs::read(cache_path.path()).unwrap(), before);
+}
+
+#[test]
+fn cache_globs_still_prune_and_update_cache() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str(&lipsum(100)).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_path.path().with_extension("lock");
+
+    let mut seeded: HashMap<PathBuf, blake3::Hash> = HashMap::new();
+    seeded.insert(PathBuf::from("/nonexistent/stale"), blake3::hash(b"stale"));
+    let output_file = fs::File::create(cache_path.path()).unwrap();
+    bincode::serialize_into(&output_file, &seeded).unwrap();
+    let before = fs::read(cache_path.path()).unwrap();
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        foo,
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains("debug: reading cache")
+            .and(contains("debug: saving updated cache")),
+    );
+
+    assert!(lock_path.exists());
+    let after = fs::read(cache_path.path()).unwrap();
+    assert_ne!(after, before);
+    let updated: HashMap<PathBuf, blake3::Hash> = bincode::deserialize(&after).unwrap();
+    assert!(!updated.contains_key(&PathBuf::from("/nonexistent/stale")));
+    assert!(updated.contains_key(foo.path()));
 }
 
 #[test]
