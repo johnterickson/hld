@@ -107,14 +107,17 @@ fn dryrun() {
 fn unreadable_file() {
     let _cache_dir = setup_cache_dir();
     let lorem_ipsum = lipsum(100);
-    // set up the test dir
+    // set up the test dir; the two files share a size so the unreadable
+    // file is hashed and the error propagates
     let tmp = assert_fs::TempDir::new().unwrap();
-    let foo = tmp.child("foo.txt");
+    let foo = tmp.child("aaa.txt");
+    let bar = tmp.child("zzz.txt");
     foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
 
     fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(tmp.child("*.txt"))
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
@@ -343,4 +346,87 @@ fn symlinking() {
         fs::read_link(foo.path()).unwrap_or(foo.path().to_path_buf()),
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
+}
+
+#[test]
+fn unique_size_corpus_no_digest() {
+    let _cache_dir = setup_cache_dir();
+    // set up the test dir with distinct-size files
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("aaa.txt");
+    let bar = tmp.child("bbb.txt");
+    foo.write_str(&"a".repeat(100)).unwrap();
+    bar.write_str(&"b".repeat(200)).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("computing digest").not()),
+        );
+
+    assert_ne!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn duplicate_pair_still_found() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("aaa.txt");
+    let bar = tmp.child("zzz.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("computing digest")
+                .and(contains(format!(
+                    "{} saved in the deduplication of 1 files",
+                    pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+                ))),
+        );
+
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn hardlink_farm_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir: a farm of hardlinked paths plus a distinct inode with the same content
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("aaa.txt");
+    let bar = tmp.child("bbb.txt");
+    let baz = tmp.child("ccc.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(foo.path(), bar.path()).unwrap();
+    baz.write_str(&lorem_ipsum).unwrap();
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&baz));
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!("computing digest of {}", foo.path().display()))
+                .and(contains(format!("computing digest of {}", baz.path().display())))
+                .and(contains(format!("computing digest of {}", bar.path().display())).not())
+                .and(contains(format!(
+                    "{} saved in the deduplication of 2 files",
+                    pretty_bytes::converter::convert(lorem_ipsum.len() as f64 * 2.0)
+                ))),
+        );
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_eq!(inos(&foo), inos(&baz));
 }

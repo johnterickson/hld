@@ -14,7 +14,6 @@ use std::os::unix::fs as ufs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::vec::Vec;
 
 /// compute the digest of a file
@@ -42,43 +41,64 @@ fn find_file_duplicates<'a>(
     paths: &'a [PathBuf],
     caches: &'a [PathBuf],
 ) -> Result<Vec<Vec<&'a PathBuf>>> {
-    // compute a map of the digests to the path with that digest
-    let ino_map = Mutex::new(HashMap::new());
     let cache = update_cache(config, caches)?;
 
     // get some metadata and filter out the empty files
-    let mut path_inos: Vec<(&'a PathBuf, (u64, u64))> = Vec::new();
+    let mut path_inos: Vec<(&'a PathBuf, (u64, u64), u64)> = Vec::new();
     for path in chain(caches, paths) {
         let metadata = fs::metadata(path).path_ctx(path)?;
         if metadata.len() > 0 {
-            path_inos.push((path, inos_m(&metadata)));
+            path_inos.push((path, inos_m(&metadata), metadata.len()));
         }
     }
 
-    // compute the digests
-    let digests = path_inos
-        .par_iter()
-        .map(|(path, inode)| -> Result<(&'a PathBuf, Hash)> {
-            let ino_digest: Option<Hash> = ino_map.lock().unwrap().get(inode).copied();
-            let digest = if let Some(digest) = ino_digest {
-                digest
-            } else {
-                let digest = if let Some(digest) = cache.get(*path) {
-                    *digest
-                } else {
-                    file_digest(path)?
-                };
-                ino_map.lock().unwrap().insert(*inode, digest);
-                digest
-            };
-            Ok((path, digest))
-        })
-        .collect::<Result<Vec<(&'a PathBuf, Hash)>>>()?;
+    // group paths by (dev,ino), first occurrence wins; chain(caches, paths) order preserved
+    let mut group_ino: Vec<(u64, u64)> = Vec::new();
+    let mut group_paths: Vec<Vec<&'a PathBuf>> = Vec::new();
+    let mut group_size: Vec<u64> = Vec::new();
+    let mut group_idx: HashMap<(u64, u64), usize> = HashMap::new();
+    for (path, inode, size) in &path_inos {
+        let idx = *group_idx.entry(*inode).or_insert_with(|| {
+            group_paths.push(Vec::new());
+            group_ino.push(*inode);
+            group_size.push(*size);
+            group_paths.len() - 1
+        });
+        group_paths[idx].push(*path);
+    }
 
-    // merge the digests in a hashmap
+    // only hash inode groups whose size is shared by at least 2 distinct inodes
+    let mut size_count: HashMap<u64, usize> = HashMap::new();
+    for size in &group_size {
+        *size_count.entry(*size).or_insert(0) += 1;
+    }
+    let colliding: Vec<usize> = (0..group_ino.len())
+        .filter(|&i| size_count[&group_size[i]] >= 2)
+        .collect();
+
+    // compute a digest per colliding group; any path's cached digest may serve the group
+    let digests: Vec<(usize, Hash)> = colliding
+        .par_iter()
+        .map(|&i| -> Result<(usize, Hash)> {
+            let group = &group_paths[i];
+            let digest = match group.iter().find_map(|path| cache.get(*path)) {
+                Some(digest) => *digest,
+                None => file_digest(group[0])?,
+            };
+            Ok((i, digest))
+        })
+        .collect::<Result<Vec<(usize, Hash)>>>()?;
+
+    // merge the digests in a hashmap, in chain(caches, paths) order
+    let mut digest_by_inode: HashMap<(u64, u64), Hash> = HashMap::new();
+    for (i, digest) in &digests {
+        digest_by_inode.insert(group_ino[*i], *digest);
+    }
     let mut res = hashmap! {};
-    for (path, digest) in digests {
-        res.entry(digest).or_insert_with(Vec::new).push(path);
+    for (path, inode, _) in &path_inos {
+        if let Some(digest) = digest_by_inode.get(inode) {
+            res.entry(*digest).or_insert_with(Vec::new).push(*path);
+        }
     }
 
     // then just keep the paths with duplicates
