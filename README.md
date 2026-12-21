@@ -100,6 +100,23 @@ For example: `hld "target/*" --cache "stable/*" --dry-run` only show how many
 files would be deduplicated and how much space would be saved, but actually
 does nothing.
 
+The final report counts only the links actually created — or, with
+`--dry-run`, the links that *would* be created. Files that are already
+linked to each other, or that live on another device, are skipped and
+contribute nothing to the reported savings.
+
+#### link attributes
+
+When replacing a duplicate, `hld` does not restore any attribute for the
+default `hardlink` strategy: the source file (the first duplicate kept) is
+authoritative, and since every link of the group shares its inode, its
+timestamps and permissions apply to the whole group. The `symlink` and
+`reflink` strategies instead give the destination a new inode, so `hld`
+carries over the metadata of the file it replaces. (Note that the permission
+restore uses `fs::set_permissions`, which follows symlinks: with
+`--strategy symlink`, the permissions are applied to the source file
+itself.)
+
 #### log level
 
 The amount of output displayed by `hld` can be controlled by the `--log-level`

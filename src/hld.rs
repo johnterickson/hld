@@ -154,8 +154,12 @@ pub fn hardlink_deduplicate(config: &Config, paths: &[PathBuf], caches: &[PathBu
     let mut dedup_size: u64 = 0;
     let mut dedup_files: usize = 0;
     for dup in dups {
-        dedup_size += file_hardlinks(config, dup[0], &dup[1..])?;
-        dedup_files += dup.len() - 1;
+        // the accounting comes from file_hardlinks itself: it only counts
+        // the links actually performed (real run) or that would be performed
+        // (dry-run), not every candidate of the group
+        let (size, files) = file_hardlinks(config, dup[0], &dup[1..])?;
+        dedup_size += size;
+        dedup_files += files;
     }
     debug!("{dedup_size} bytes saved");
     debug!("{dedup_files} files deduplicated");
@@ -167,11 +171,27 @@ pub fn hardlink_deduplicate(config: &Config, paths: &[PathBuf], caches: &[PathBu
     Ok(())
 }
 
-fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Result<u64> {
+/// Deduplicate one group of duplicates around `path` (the source, kept as
+/// `dup[0]`), replacing each candidate that shares the device but not the
+/// inode with a link to the source.
+///
+/// Returns `(bytes, files)`, counting only the links actually performed
+/// (real run) or that would be performed (dry-run). Candidates that are
+/// already linked to the source, or that live on another device, are
+/// skipped and count zero.
+fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Result<(u64, usize)> {
     let metadata = fs::metadata(path).path_ctx(path)?;
     let inode = inos_m(&metadata);
+    let mut saved_bytes: u64 = 0;
+    let mut linked_files: usize = 0;
     for hardlink in hardlinks {
-        let hinode = inos(hardlink)?;
+        // One single fs::metadata call per hardlink: the inode/device decide
+        // whether a link is needed, and — for the strategies that create a
+        // new inode for the destination — the same metadata is reused for
+        // the attribute restore below. A dry-run therefore never stats for
+        // an attribute restore it will never do.
+        let hardlink_metadata = fs::metadata(hardlink).path_ctx(hardlink)?;
+        let hinode = inos_m(&hardlink_metadata);
         if hinode != inode && hinode.0 == inode.0 {
             debug!(
                 "{}ing {} and {}",
@@ -179,16 +199,32 @@ fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Resul
                 path.display(),
                 hardlink.display(),
             );
-            let dest_metadata = fs::metadata(hardlink).path_ctx(hardlink)?;
             if !config.dry_run {
+                // Attribute policy: the source (dup[0]) is authoritative.
+                // For HardLink, the destination keeps sharing the source's
+                // inode, so writing the destination's old metadata onto it
+                // would mutate the source's own timestamps and permissions;
+                // hence no restore for HardLink.
+                // SymLink/RefLink instead give the destination a new inode,
+                // so the replaced file's metadata is carried over. Note that
+                // fs::set_permissions follows symlinks: with SymLink, the
+                // permissions are applied to the source file itself.
+                let dest_metadata = match config.strategy {
+                    Strategy::HardLink => None,
+                    Strategy::SymLink | Strategy::RefLink => Some(hardlink_metadata),
+                };
                 std::fs::remove_file(hardlink).path_ctx(hardlink)?;
                 match config.strategy {
                     Strategy::SymLink => ufs::symlink(path, hardlink).path_ctx(path)?,
                     Strategy::HardLink => fs::hard_link(path, hardlink).path_ctx(path)?,
                     Strategy::RefLink => reflink_copy::reflink(path, hardlink).path_ctx(path)?,
                 }
-                restore_file_attributes(hardlink, &dest_metadata)?;
+                if let Some(dest_metadata) = dest_metadata {
+                    restore_file_attributes(hardlink, &dest_metadata)?;
+                }
             }
+            saved_bytes += metadata.len();
+            linked_files += 1;
         } else {
             debug!(
                 "{} and {} are already {}ed",
@@ -198,7 +234,7 @@ fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Resul
             );
         }
     }
-    Ok(metadata.len() * hardlinks.len() as u64)
+    Ok((saved_bytes, linked_files))
 }
 
 fn restore_file_attributes(path: &Path, metadata: &fs::Metadata) -> Result<()> {
@@ -235,10 +271,6 @@ pub fn glob_to_files(globs: &[String]) -> Result<Vec<PathBuf>> {
 }
 
 /// returns the inodes of the partition and of the file
-fn inos(path: &Path) -> Result<(u64, u64)> {
-    Ok(inos_m(&fs::metadata(path).path_ctx(path)?))
-}
-
 fn inos_m(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }

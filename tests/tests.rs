@@ -9,10 +9,14 @@ use predicates::prelude::predicate::path::*;
 use predicates::prelude::predicate::str::*;
 use predicates::prelude::*;
 use std::fs;
+use std::fs::FileTimes;
 use std::fs::Permissions;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::string::ToString;
+use std::time::Duration;
+use std::time::SystemTime;
 
 #[test]
 fn empty_run() {
@@ -343,4 +347,129 @@ fn symlinking() {
         fs::read_link(foo.path()).unwrap_or(foo.path().to_path_buf()),
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
+}
+
+#[test]
+fn already_linked_reports_zero() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    // bar is already a hardlink of foo: nothing may be counted
+    fs::remove_file(bar.path()).unwrap();
+    fs::hard_link(foo.path(), bar.path()).unwrap();
+    assert_eq!(inos(&foo), inos(&bar));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+}
+
+#[test]
+fn rerun_after_deduplication_reports_zero() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    // the first run deduplicates the two files
+    hld!(tmp.child("*.txt")).success().stderr(contains(format!(
+        "{} saved in the deduplication of 1 files",
+        pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+    )));
+    assert_eq!(inos(&foo), inos(&bar));
+
+    // the second run has nothing left to link and reports zero
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+}
+
+#[test]
+fn dryrun_reports_would_link_counts() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir; sorted order: a.txt, b.txt, c.txt, d.txt
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let a = tmp.child("a.txt");
+    let b = tmp.child("b.txt");
+    let c = tmp.child("c.txt");
+    let d = tmp.child("d.txt");
+    a.write_str(&lorem_ipsum).unwrap();
+    b.write_str(&lorem_ipsum).unwrap();
+    c.write_str(&lorem_ipsum).unwrap();
+    d.write_str(&lorem_ipsum).unwrap();
+
+    // b.txt is already a hardlink of a.txt: only c.txt and d.txt would be
+    // linked, and only those two may be counted
+    fs::remove_file(b.path()).unwrap();
+    fs::hard_link(a.path(), b.path()).unwrap();
+
+    hld!("--dry-run", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 2 files",
+            pretty_bytes::converter::convert(2.0 * lorem_ipsum.len() as f64)
+        )));
+
+    // the dry-run did not modify anything
+    assert_eq!(inos(&a), inos(&b));
+    assert_ne!(inos(&a), inos(&c));
+    assert_ne!(inos(&a), inos(&d));
+}
+
+#[test]
+fn hardlink_run_preserves_source_attributes() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir; aaa.txt sorts first, so it is the source (dup[0])
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let aaa = tmp.child("aaa.txt");
+    let zzz = tmp.child("zzz.txt");
+    aaa.write_str(&lorem_ipsum).unwrap();
+    zzz.write_str(&lorem_ipsum).unwrap();
+
+    // distinct timestamps and permissions on both files
+    let old_mtime = SystemTime::now() - Duration::from_secs(3600);
+    fs::set_permissions(aaa.path(), Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(zzz.path(), Permissions::from_mode(0o600)).unwrap();
+    fs::File::open(aaa.path())
+        .unwrap()
+        .set_times(
+            FileTimes::new()
+                .set_accessed(old_mtime)
+                .set_modified(old_mtime),
+        )
+        .unwrap();
+    fs::File::open(zzz.path())
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(SystemTime::now()))
+        .unwrap();
+
+    let aaa_before = fs::metadata(aaa.path()).unwrap();
+    assert_eq!(aaa_before.mode() & 0o777, 0o644);
+
+    hld!(tmp.child("*.txt")).success();
+
+    // both files now share the same inode...
+    assert_eq!(inos(&aaa), inos(&zzz));
+
+    // ...and the source kept its own mtime and mode: the replaced file's
+    // metadata must not be written onto the shared inode
+    let aaa_after = fs::metadata(aaa.path()).unwrap();
+    assert_eq!(aaa_after.mtime(), aaa_before.mtime());
+    assert_eq!(aaa_after.mtime_nsec(), aaa_before.mtime_nsec());
+    assert_eq!(aaa_after.mode() & 0o777, 0o644);
 }
