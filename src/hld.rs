@@ -90,6 +90,15 @@ fn find_file_duplicates<'a>(
 }
 
 fn update_cache(config: &Config, paths: &[PathBuf]) -> Result<HashMap<PathBuf, Hash>> {
+    // Without cache paths and without --clear-cache, there is nothing to
+    // read, prune or write: skip creating the cache dir and lock file and
+    // do not touch the cache file at all. `--clear-cache` without cache
+    // paths keeps its current (no-op) semantics on purpose.
+    if paths.is_empty() && !config.clear_cache {
+        debug!("no cache paths, skipping cache setup");
+        return Ok(HashMap::new());
+    }
+
     // locking the cache
     let cache_dir = config.cache_path.parent().unwrap().to_owned();
     fs::create_dir_all(&cache_dir).path_ctx(&cache_dir)?;

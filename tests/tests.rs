@@ -315,6 +315,122 @@ fn recursive() {
 }
 
 #[test]
+fn no_cache_paths_skips_cache_setup() {
+    // set up a tmp dir with many files and warm up a large cache with -c
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let mut files = Vec::new();
+    for i in 0..100 {
+        let file = tmp.child(format!("f{i}.txt"));
+        file.write_str(&lipsum(10 + i)).unwrap();
+        files.push(file);
+    }
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_dir.child("digests.lock");
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        tmp.child("*"),
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stderr(contains("debug: saving updated cache"));
+
+    cache_path.assert(exists());
+    // a normal -c run still creates the cache lock file
+    lock_path.assert(exists());
+    let seeded_cache = fs::read(cache_path.path()).unwrap();
+    assert!(seeded_cache.len() > 100);
+
+    // remove the lock file and all cached files so the cache is stale
+    fs::remove_file(lock_path.path()).unwrap();
+    for file in &files {
+        fs::remove_file(file.path()).unwrap();
+    }
+
+    // a run without -c must not touch the cache at all
+    let other = assert_fs::TempDir::new().unwrap();
+    let bar = other.child("bar.txt");
+    bar.write_str(&lipsum(200)).unwrap();
+
+    hld!("--log-level", "debug", "--cache-path", cache_path, bar)
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("skipping cache setup"))
+                .and(contains("reading cache").not())
+                .and(contains("saving updated cache").not()),
+        );
+
+    // no lock file was created ...
+    lock_path.assert(missing());
+    // ... and the stale cache was neither read nor pruned
+    assert_eq!(fs::read(cache_path.path()).unwrap(), seeded_cache);
+}
+
+#[test]
+fn clear_cache_without_cache_paths_behaves_as_before() {
+    // warm up a cache with -c
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str(&lipsum(100)).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_dir.child("digests.lock");
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        foo,
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stderr(contains("debug: saving updated cache"));
+
+    cache_path.assert(exists());
+    lock_path.assert(exists());
+    let seeded_cache = fs::read(cache_path.path()).unwrap();
+    fs::remove_file(lock_path.path()).unwrap();
+
+    // --clear-cache without any -c path keeps its current semantics: it
+    // still goes through the cache setup (lock created) but does not
+    // rewrite the cache file
+    let other = assert_fs::TempDir::new().unwrap();
+    let bar = other.child("bar.txt");
+    bar.write_str(&lipsum(200)).unwrap();
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache-path",
+        cache_path,
+        "--clear-cache",
+        bar
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains("0 B saved in the deduplication of 0 files")
+            .and(contains("skipping cache setup").not())
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                bar.path().display()
+            ))),
+    );
+
+    lock_path.assert(exists());
+    assert_eq!(fs::read(cache_path.path()).unwrap(), seeded_cache);
+}
+
+#[test]
 fn symlinking() {
     let _cache_dir = setup_cache_dir();
     let lorem_ipsum = lipsum(100);
