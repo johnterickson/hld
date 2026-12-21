@@ -98,7 +98,19 @@ the disk, cache included.
 
 For example: `hld "target/*" --cache "stable/*" --dry-run` only show how many
 files would be deduplicated and how much space would be saved, but actually
-does nothing.
+does nothing. Only links that would actually be performed are counted:
+files that are already linked and files on a different device are skipped and
+count as zero.
+
+#### attributes and strategies
+
+With the default `--strategy hardlink`, the source file — the first path found
+for a duplicate group — is authoritative: its permissions and timestamps are
+kept, and the destination's previous attributes are not copied onto the shared
+inode. With `--strategy symlink` or `--strategy reflink`, the destination is a
+new inode (or a symlink), so `hld` restores the destination's previous
+permissions and timestamps. Note that restoring permissions on a symlink
+follows the link and therefore changes the target's permissions.
 
 #### log level
 
