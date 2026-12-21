@@ -344,3 +344,111 @@ fn symlinking() {
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
 }
+
+#[test]
+fn already_linked_reports_zero() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    bar.write_str(&lorem_ipsum).unwrap();
+    // link them by hand, then run hld: nothing is left to deduplicate
+    std::fs::hard_link(bar.path(), foo.path()).unwrap();
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn rerun_reports_zero() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&foo), inos(&bar));
+
+    // re-running on the already deduplicated tree saves nothing
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+}
+
+#[test]
+fn dryrun_reports_would_link_counts() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir with three duplicate files; sorted order makes
+    // `bar` the source (dup[0]) and the would-link candidates `baz` and `foo`
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let bar = tmp.child("bar.txt");
+    let baz = tmp.child("baz.txt");
+    let foo = tmp.child("foo.txt");
+    bar.write_str(&lorem_ipsum).unwrap();
+    baz.write_str(&lorem_ipsum).unwrap();
+    foo.write_str(&lorem_ipsum).unwrap();
+
+    // link one pair: only the remaining file would be linked
+    std::fs::remove_file(baz.path()).unwrap();
+    std::fs::hard_link(bar.path(), baz.path()).unwrap();
+
+    hld!("--dry-run", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    // the dry run must not modify anything
+    assert_eq!(inos(&bar), inos(&baz));
+    assert_ne!(inos(&bar), inos(&foo));
+    assert_ne!(inos(&baz), inos(&foo));
+}
+
+#[test]
+fn source_attributes_unchanged_after_hardlink_run() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir: sorted order makes `alpha` the source (dup[0])
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let alpha = tmp.child("alpha.txt");
+    let beta = tmp.child("beta.txt");
+    alpha.write_str(&lorem_ipsum).unwrap();
+    beta.write_str(&lorem_ipsum).unwrap();
+
+    let mtime_before = fs::metadata(alpha.path()).unwrap().modified().unwrap();
+    let mode_before = fs::metadata(alpha.path()).unwrap().permissions().mode();
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&alpha), inos(&beta));
+    let alpha_metadata = fs::metadata(alpha.path()).unwrap();
+    assert_eq!(alpha_metadata.modified().unwrap(), mtime_before);
+    assert_eq!(alpha_metadata.permissions().mode(), mode_before);
+}

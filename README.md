@@ -94,11 +94,28 @@ hld -c "$HOME/.m2/**/*" "myproject/**/*"
 #### dry run
 
 Using the option `--dry-run` or `-n` prevents `hld` to modify anytring on
-the disk, cache included.
+the disk, cache included. The reported number of files and bytes saved counts
+only the links that *would* be performed: destinations that are already
+linked to the source (same inode) or that live on another filesystem are
+skipped and count zero.
 
 For example: `hld "target/*" --cache "stable/*" --dry-run` only show how many
 files would be deduplicated and how much space would be saved, but actually
 does nothing.
+
+#### attributes
+
+The first file of a duplicated group (`dup[0]`, the first occurrence in the
+glob order, caches included) is the authoritative source of its group.
+
+* With the default `hardlink` strategy, the destination is linked to the
+  source's inode, so the destination's old mtime/mode are intentionally not
+  restored: restoring them would overwrite the source's own attributes. The
+  source is never modified.
+* With the `symlink` or `reflink` strategies, the destination gets a new
+  inode, so its old mtime/mode are restored onto it. Note that
+  `set_permissions` follows symlinks, so the `symlink` strategy may change
+  the permissions of the target file.
 
 #### log level
 
