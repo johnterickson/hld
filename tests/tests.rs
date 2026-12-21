@@ -344,3 +344,120 @@ fn symlinking() {
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
 }
+
+#[test]
+fn already_linked_reports_zero_saved() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(foo.path(), bar.path()).unwrap();
+
+    assert_eq!(inos(&foo), inos(&bar));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+}
+
+#[test]
+fn rerun_reports_zero_saved() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&foo), inos(&bar));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+}
+
+#[test]
+fn dry_run_reports_would_link_counts() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    let baz = tmp.child("baz.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+    baz.write_str(&lorem_ipsum).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&baz));
+    assert_ne!(inos(&bar), inos(&baz));
+
+    hld!(tmp.child("*.txt"), "--dry-run")
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 2 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64 * 2.0)
+        )));
+
+    // A dry run must not link anything.
+    assert_ne!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&baz));
+    assert_ne!(inos(&bar), inos(&baz));
+}
+
+#[test]
+fn hardlink_preserves_source_mtime_and_mode() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    // Glob results are sorted, so bar.txt is dup[0] (the source).
+    let source = tmp.child("bar.txt");
+    let dest = tmp.child("foo.txt");
+    source.write_str(&lorem_ipsum).unwrap();
+    dest.write_str(&lorem_ipsum).unwrap();
+
+    let source_mtime = filetime::FileTime::from_unix_time(1_000_000, 0);
+    let dest_mtime = filetime::FileTime::from_unix_time(2_000_000, 0);
+    filetime::set_file_times(source.path(), source_mtime, source_mtime).unwrap();
+    filetime::set_file_times(dest.path(), dest_mtime, dest_mtime).unwrap();
+    fs::set_permissions(source.path(), Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(dest.path(), Permissions::from_mode(0o600)).unwrap();
+
+    assert_ne!(inos(&source), inos(&dest));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&source), inos(&dest));
+    // The shared inode keeps the source's mtime/mode, not the
+    // destination's old ones.
+    for path in [source.path(), dest.path()] {
+        let metadata = fs::metadata(path).unwrap();
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&metadata),
+            source_mtime
+        );
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+    }
+}

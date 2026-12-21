@@ -32,6 +32,13 @@ Because of its caching feature, it is an efficient way to deduplicate files
 that might have been copied by some automated process — for example a maven
 build.
 
+With the default `hardlink` strategy, the first duplicate (the source) is
+authoritative: deduplication does not restore the replaced file's
+permissions or timestamps onto the shared inode, so the source's
+permissions and modification time are preserved. With `symlink` and
+`reflink`, the replaced file's previous permissions and timestamps are
+restored on the new link.
+
 Usage
 -----
 
