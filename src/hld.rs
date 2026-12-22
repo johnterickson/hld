@@ -218,8 +218,10 @@ pub fn hardlink_deduplicate(config: &Config, paths: &[PathBuf], caches: &[PathBu
 
 /// link the `hardlinks` files to `path`. Returns the number of bytes saved and
 /// the number of links performed - or that would be performed in a dry run.
-/// Candidates already pointing to the same inode, or on another device, are
-/// skipped and accounted for as zero.
+/// Each link is accounted for with the size of `path`, the source of the link
+/// (the first duplicate found, which is authoritative for the group): it is the
+/// file whose space is shared. Candidates already pointing to the same inode,
+/// or on another device, are skipped and accounted for as zero.
 fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Result<(u64, usize)> {
     let metadata = fs::metadata(path).path_ctx(path)?;
     let inode = inos_m(&metadata);
@@ -258,7 +260,7 @@ fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Resul
                     restore_file_attributes(hardlink, &link_metadata)?;
                 }
             }
-            saved_bytes += link_metadata.len();
+            saved_bytes += metadata.len();
             linked_files += 1;
         } else {
             debug!(

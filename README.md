@@ -123,7 +123,9 @@ target).
 The summary displayed at the end of a run counts only the links that were
 actually created — or that would be created with `--dry-run`. Files already
 linked to the same inode, or residing on another device, are skipped and
-count for nothing.
+count for nothing. Each counted link accounts the size of the file it points
+to — the authoritative first duplicate of the group — not the size of the
+file that was replaced.
 
 #### log level
 
