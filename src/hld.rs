@@ -91,8 +91,14 @@ fn find_file_duplicates<'a>(
 
 fn update_cache(config: &Config, paths: &[PathBuf]) -> Result<HashMap<PathBuf, Hash>> {
     // No cache globs and no explicit clear: skip cache setup entirely.
-    // With --clear-cache and no cache globs, keep today's behaviour (create
-    // the cache dir/lock and lock it, but do not read or rewrite the cache).
+    // Documented side effects (not fixed here):
+    // - A --cache glob that matches nothing is conflated with no --cache
+    //   glob by paths.is_empty(), so it now behaves like no --cache (no
+    //   prune/warm).
+    // - Plain runs with no cache globs no longer opportunistically prune
+    //   stale entries. With --clear-cache and no cache globs, today's
+    //   behaviour is preserved (create the cache dir/lock and lock it, but
+    //   do not read or rewrite the cache).
     if paths.is_empty() && !config.clear_cache {
         return Ok(HashMap::new());
     }

@@ -11,8 +11,8 @@ use predicates::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::fs::Permissions;
-use std::path::PathBuf;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::string::ToString;
 
@@ -348,12 +348,7 @@ fn no_cache_globs_does_not_create_cache_dir_or_lock() {
     let cache_path = cache_parent.child("digests");
     let lock_path = cache_path.path().with_extension("lock");
 
-    hld!(
-        "--cache-path",
-        cache_path,
-        tmp.child("*.txt")
-    )
-    .success();
+    hld!("--cache-path", cache_path, tmp.child("*.txt")).success();
 
     assert!(!cache_parent.path().exists());
     assert!(!lock_path.exists());
@@ -424,10 +419,7 @@ fn cache_globs_still_prune_and_update_cache() {
     )
     .success()
     .stdout(is_empty())
-    .stderr(
-        contains("debug: reading cache")
-            .and(contains("debug: saving updated cache")),
-    );
+    .stderr(contains("debug: reading cache").and(contains("debug: saving updated cache")));
 
     assert!(lock_path.exists());
     let after = fs::read(cache_path.path()).unwrap();
@@ -435,6 +427,87 @@ fn cache_globs_still_prune_and_update_cache() {
     let updated: HashMap<PathBuf, blake3::Hash> = bincode::deserialize(&after).unwrap();
     assert!(!updated.contains_key(&PathBuf::from("/nonexistent/stale")));
     assert!(updated.contains_key(foo.path()));
+}
+
+#[test]
+fn no_cache_globs_dry_run_preserves_cache_and_reports_same_count() {
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_path.path().with_extension("lock");
+
+    let mut seeded: HashMap<PathBuf, blake3::Hash> = HashMap::new();
+    seeded.insert(PathBuf::from("/nonexistent/stale"), blake3::hash(b"stale"));
+    seeded.insert(
+        foo.path().to_path_buf(),
+        blake3::hash(lorem_ipsum.as_bytes()),
+    );
+    let output_file = fs::File::create(cache_path.path()).unwrap();
+    bincode::serialize_into(&output_file, &seeded).unwrap();
+    let before = fs::read(cache_path.path()).unwrap();
+    assert!(!lock_path.exists());
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--dry-run",
+        "--cache-path",
+        cache_path,
+        tmp.child("*.txt")
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        ))
+        .and(contains("debug: reading cache").not())
+        .and(contains("debug: saving updated cache").not()),
+    );
+
+    assert!(!lock_path.exists());
+    assert_eq!(fs::read(cache_path.path()).unwrap(), before);
+    assert_ne!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn no_cache_globs_skips_corrupt_cache_without_deserialising() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str(&lipsum(100)).unwrap();
+
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let lock_path = cache_path.path().with_extension("lock");
+
+    fs::write(cache_path.path(), b"not a valid bincode cache").unwrap();
+    let before = fs::read(cache_path.path()).unwrap();
+    assert!(!lock_path.exists());
+
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache-path",
+        cache_path,
+        tmp.child("*.txt")
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains("debug: computing digest of")
+            .and(contains("debug: reading cache").not())
+            .and(contains("debug: saving updated cache").not()),
+    );
+
+    assert!(!lock_path.exists());
+    assert_eq!(fs::read(cache_path.path()).unwrap(), before);
 }
 
 #[test]
