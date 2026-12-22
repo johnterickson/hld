@@ -55,7 +55,7 @@ fn find_file_duplicates<'a>(
     // Group paths by inode, preserving first-occurrence order.
     let mut groups: Vec<((u64, u64), u64, Vec<&'a PathBuf>)> = Vec::new();
     let mut group_index: HashMap<(u64, u64), usize> = HashMap::new();
-    for (path, inode, size) in path_inos {
+    for &(path, inode, size) in &path_inos {
         if let Some(&index) = group_index.get(&inode) {
             groups[index].2.push(path);
         } else {
@@ -66,21 +66,24 @@ fn find_file_duplicates<'a>(
 
     // Only inodes sharing a size with at least one other distinct
     // inode can have a duplicate; unique sizes need no digest.
+    // Skip semantic: a size belonging to a single distinct inode is
+    // never opened or hashed, so an unreadable file with a unique
+    // size no longer errors (it is simply not a duplicate candidate).
     let mut size_counts: HashMap<u64, usize> = HashMap::new();
     for (_, size, _) in &groups {
         *size_counts.entry(*size).or_default() += 1;
     }
-    let candidate_groups: Vec<Vec<&'a PathBuf>> = groups
+    let candidate_groups: Vec<((u64, u64), Vec<&'a PathBuf>)> = groups
         .into_iter()
         .filter(|(_, size, _)| size_counts[size] >= 2)
-        .map(|(_, _, paths)| paths)
+        .map(|(inode, _, paths)| (inode, paths))
         .collect();
 
     // Hash one representative per candidate inode group, reusing a
     // cached digest from any path in the group when available.
     let group_digests = candidate_groups
         .par_iter()
-        .map(|paths| -> Result<Hash> {
+        .map(|(_, paths)| -> Result<Hash> {
             match paths.iter().find_map(|path| cache.get(*path).copied()) {
                 Some(digest) => Ok(digest),
                 None => file_digest(paths[0]),
@@ -88,11 +91,20 @@ fn find_file_duplicates<'a>(
         })
         .collect::<Result<Vec<Hash>>>()?;
 
-    // Expand each digest to every path in its inode group.
+    // Emit digests in `path_inos` (chain(caches, paths)) order,
+    // looking each path's digest up by inode, rather than expanding
+    // group by group. This preserves the original path order (and
+    // hence which path is `dup[0]`) even when hardlinks interleave
+    // with other inodes.
+    let inode_digests: HashMap<(u64, u64), Hash> = candidate_groups
+        .iter()
+        .map(|(inode, _)| *inode)
+        .zip(group_digests)
+        .collect();
     let mut digests: Vec<(&'a PathBuf, Hash)> = Vec::new();
-    for (paths, digest) in candidate_groups.iter().zip(group_digests) {
-        for path in paths {
-            digests.push((*path, digest));
+    for (path, inode, _) in &path_inos {
+        if let Some(digest) = inode_digests.get(inode) {
+            digests.push((*path, *digest));
         }
     }
 
