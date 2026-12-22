@@ -1,0 +1,266 @@
+{
+  "providers": [
+    {
+      "name": "unsloth",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": "local"
+    },
+    {
+      "name": "strata",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": "local"
+    },
+    {
+      "name": "project-maya",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": "local"
+    },
+    {
+      "name": "gufo",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": "local"
+    },
+    {
+      "name": "muse-inference",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": "local"
+    },
+    {
+      "name": "llama-swap",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": "local"
+    }
+  ],
+  "models": [
+    {
+      "id": "warm-vision",
+      "provider": "llama-swap",
+      "wireModel": "warm-vision",
+      "name": "warm text+vision (only fast)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "warm-fast",
+      "provider": "llama-swap",
+      "wireModel": "warm-fast",
+      "name": "warm text-only (only fast)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": false
+        }
+      }
+    },
+    {
+      "id": "warm-any",
+      "provider": "llama-swap",
+      "wireModel": "warm-any",
+      "name": "warm text-only (any)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": false
+        }
+      }
+    },
+    {
+      "id": "glimmer",
+      "provider": "unsloth",
+      "wireModel": "glimmer-unsloth",
+      "name": "Muse Glimmer 1.5 30B Q8_0 (Unsloth - fallback)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "glimmer",
+      "provider": "gufo",
+      "wireModel": "glimmer-gufo",
+      "name": "Muse Glimmer 1.5 30B UD-Q4_K_XL (gufo - preferred)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "glimmer-512k",
+      "provider": "gufo",
+      "wireModel": "glimmer-gufo-512k",
+      "name": "Muse Glimmer 1.5 30B UD-Q4_K_XL (gufo - 512K context)",
+      "maxContextWindowTokens": 524288,
+      "maxPromptTokens": 491520,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "qwen3.8-flash-next",
+      "provider": "strata",
+      "wireModel": "qwen3.8-flash-next-iq3_xxs",
+      "name": "Qwen3.8 Flash Next IQ3_XXS (Strata)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": false
+        }
+      }
+    },
+    {
+      "id": "qwen4-35b",
+      "provider": "project-maya",
+      "wireModel": "qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B UD-Q4_K_XL (Project Maya - fallback)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-35b",
+      "provider": "gufo",
+      "wireModel": "qwen4-35b-a3b-gufo",
+      "name": "Qwen4 35B-A3B UD-Q4_K_XL (gufo - preferred)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "inkling-2-mini",
+      "provider": "gufo",
+      "wireModel": "inkling-2-mini-gufo",
+      "name": "Inkling 2 Mini UD-Q4_K_XL (gufo)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "nemochonk-maya-m",
+      "provider": "project-maya",
+      "wireModel": "nemochonk-nano-95b",
+      "name": "NemoChonk Nano 95B Maya-M (Project Maya - preferred)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": true
+        }
+      }
+    },
+    {
+      "id": "nemochonk-q4",
+      "provider": "gufo",
+      "wireModel": "nemochonk-nano-95b-gufo",
+      "name": "NemoChonk Nano 95B UD-Q4_K_XL text-only (gufo - fallback)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": false
+        }
+      }
+    },
+    {
+      "id": "deepseek-1214-maya-xs",
+      "provider": "project-maya",
+      "wireModel": "deepseek-v4.1-flash-1214",
+      "name": "DeepSeek V4.1 Flash 1214 Maya-XS (Project Maya)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": false
+        }
+      }
+    },
+    {
+      "id": "glimmer",
+      "provider": "muse-inference",
+      "wireModel": "glimmer-muse",
+      "name": "Muse Glimmer 1.5 (muse-inference - fallback)",
+      "maxContextWindowTokens": 262144,
+      "maxPromptTokens": 229376,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "toolCalls": true,
+          "streaming": true,
+          "vision": false
+        }
+      }
+    }
+  ]
+}

@@ -1,3 +1,68 @@
+Experiment: a multi-model "council"
+=====================================
+
+This fork is an experiment in using several different local models as a
+"council" in a single Copilot CLI session, rather than one model doing
+everything. Six models from six different families — Qwen4, Qwen3.8
+Flash, Inkling, DeepSeek, NemoChonk, and Glimmer (the coordinator,
+also a council member) — reviewed this small Rust repo for speed
+improvements, critiqued each other's synthesis, and independently
+implemented the resulting top-3 changes. Every artifact is preserved
+verbatim and read-only under [`perf-review/`](perf-review/).
+
+The process ran in phases: six independent initial reviews →
+coordinator synthesis → six critiques of the synthesis → a final
+plan with pros/cons and a top 3 → six independent implementations
+of each top-3 change (18 branches) → six combined PR reviews per
+change → adjustments delegated to the consensus pick's author. The
+top 3 merged are: hash only size-colliding, distinct-inode
+candidates; honest link accounting with a HardLink attribute policy;
+and skipping cache setup when no cache globs are given. The
+conclusion, in short: helpful for design decisions and
+error-catching, wasteful as a default workflow — see
+[`perf-review/reflections.md`](perf-review/reflections.md).
+
+The local model serving configuration used for the experiment is
+snapshotted under [`setup/`](setup/), and reusable role definitions
+for a council process are in [`.github/agents/`](.github/agents/).
+
+### Council process artifacts (`perf-review/`)
+
+| Stage | Document |
+| --- | --- |
+| Initial reviews | [`01-qwen4-35b`](perf-review/01-qwen4-35b-initial.md) · [`02-qwen3.8-flash-next`](perf-review/02-qwen3.8-flash-next-initial.md) · [`03-inkling-2-mini`](perf-review/03-inkling-2-mini-initial.md) · [`04-deepseek-1214`](perf-review/04-deepseek-1214-initial.md) · [`05-nemochonk-maya-m`](perf-review/05-nemochonk-maya-m-initial.md) · [`06-glimmer`](perf-review/06-glimmer-initial.md) |
+| Synthesis | [`00-combined-summary.md`](perf-review/00-combined-summary.md) |
+| Critiques | [`01-qwen4-35b`](perf-review/critique-01-qwen4-35b.md) · [`02-qwen3.8-flash-next`](perf-review/critique-02-qwen3.8-flash-next.md) · [`03-inkling-2-mini`](perf-review/critique-03-inkling-2-mini.md) · [`04-deepseek-1214`](perf-review/critique-04-deepseek-1214.md) · [`05-nemochonk-maya-m`](perf-review/critique-05-nemochonk-maya-m.md) · [`06-glimmer`](perf-review/critique-06-glimmer.md) |
+| Final plan | [`FINAL-PLAN.md`](perf-review/FINAL-PLAN.md) |
+| PR reviews (Top 1: size+inode pre-filter) | [`qwen4-35b`](perf-review/pr-review-top1-qwen4-35b.md) · [`qwen3.8-flash-next`](perf-review/pr-review-top1-qwen3.8-flash-next.md) · [`inkling-2-mini`](perf-review/pr-review-top1-inkling-2-mini.md) · [`deepseek-1214`](perf-review/pr-review-top1-deepseek-1214.md) · [`nemochonk-maya-m`](perf-review/pr-review-top1-nemochonk-maya-m.md) · [`glimmer`](perf-review/pr-review-top1-glimmer.md) |
+| PR reviews (Top 2: link accounting) | [`qwen4-35b`](perf-review/pr-review-top2-qwen4-35b.md) · [`qwen3.8-flash-next`](perf-review/pr-review-top2-qwen3.8-flash-next.md) · [`inkling-2-mini`](perf-review/pr-review-top2-inkling-2-mini.md) · [`deepseek-1214`](perf-review/pr-review-top2-deepseek-1214.md) · [`nemochonk-maya-m`](perf-review/pr-review-top2-nemochonk-maya-m.md) · [`glimmer`](perf-review/pr-review-top2-glimmer.md) |
+| PR reviews (Top 3: skip empty cache) | [`qwen4-35b`](perf-review/pr-review-top3-qwen4-35b.md) · [`qwen3.8-flash-next`](perf-review/pr-review-top3-qwen3.8-flash-next.md) · [`inkling-2-mini`](perf-review/pr-review-top3-inkling-2-mini.md) · [`deepseek-1214`](perf-review/pr-review-top3-deepseek-1214.md) · [`nemochonk-maya-m`](perf-review/pr-review-top3-nemochonk-maya-m.md) · [`glimmer`](perf-review/pr-review-top3-glimmer.md) |
+| PR synthesis | [`PR-SYNTHESIS.md`](perf-review/PR-SYNTHESIS.md) |
+| Reflections | [`reflections.md`](perf-review/reflections.md) |
+
+### Reusable council agents (`.github/agents/`)
+
+| Agent | Role |
+| --- | --- |
+| [`council-orchestrator`](.github/agents/council-orchestrator.agent.md) | Runs phases, freezes artifacts, delegates |
+| [`council-reviewer`](.github/agents/council-reviewer.agent.md) | Independent initial review |
+| [`council-synthesizer`](.github/agents/council-synthesizer.agent.md) | Combines reviews with per-item provenance |
+| [`council-critic`](.github/agents/council-critic.agent.md) | Adversarial critique of a synthesis |
+| [`council-implementer`](.github/agents/council-implementer.agent.md) | Implements one spec in its own worktree |
+| [`council-pr-reviewer`](.github/agents/council-pr-reviewer.agent.md) | Reviews all branches for one change |
+| [`council-adjuster`](.github/agents/council-adjuster.agent.md) | Applies synthesised adjustments to the consensus pick |
+
+### Local model setup (`setup/`)
+
+Snapshots of the machine configuration used for the experiment:
+[`llama-swap.sh`](setup/llama-swap.sh) (launcher),
+[`config.yaml`](setup/config.yaml) (llama-swap model config),
+[`providers.json`](setup/providers.json) (Copilot local providers),
+and [`copilot-instructions.md`](setup/copilot-instructions.md)
+(model-selection guidance).
+
+---
+
 Hard Link Deduplicator
 ======================
 

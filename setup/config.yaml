@@ -1,0 +1,190 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mostlygeek/llama-swap/refs/heads/main/docs/config-schema.json
+# One model resident at a time: the default group router unloads the current
+# backend (whole process group) before starting the next one.
+# Run: ~/llama-swap/build/llama-swap-linux-amd64 -config ~/.config/llama-swap/config.yaml -listen 127.0.0.1:8080
+
+healthCheckTimeout: 1200
+unloadTimeout: 120
+startPort: 10001
+logToStdout: "proxy"
+sendLoadingState: true
+
+macros:
+  strata_py: /home/john/.local/share/strata/components/control/0.1.85/python/bin/python3.12
+  strata_dir: /home/john/.local/share/strata/components/control/0.1.85
+  maya: /home/john/project-maya/.venv/bin/python /home/john/project-maya/maya.py
+  glimmer_dir: /run/media/john/MODELS/unsloth/hub/models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/2f2d818a542e31d00203291df69713c8fbbf11bf
+
+models:
+  "glimmer-unsloth":
+    name: "Muse Glimmer 1.5 30B Q8_0 (Unsloth llama.cpp)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: |
+      /home/john/.unsloth/llama.cpp/llama-server
+      --host 127.0.0.1 --port ${PORT}
+      -m ${glimmer_dir}/Muse-Glimmer-1.5-30B-Q8_0.gguf
+      --mmproj ${glimmer_dir}/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
+      --model-draft ${glimmer_dir}/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+      --spec-type draft-dflash --spec-draft-n-max 3 --spec-draft-n-ubatch 68
+      -c 262144 --parallel 1 --kv-unified --flash-attn on --no-context-shift
+      -ngl -1 --fit off --jinja --ctx-checkpoints 9 --cache-ram 8929
+      --alias ${MODEL_ID}
+      --chat-template-kwargs '{"reasoning_effort": "high"}'
+
+  "qwen4-35b-a3b-ud-q4_k_xl":
+    name: "Qwen4 35B-A3B UD-Q4_K_XL (Strata)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /bin/sh -c 'cd ${strata_dir} && exec ${strata_py} ${strata_dir}/serve/server.py
+      --engine strata --config /home/john/.local/share/strata/install/strata-qwen4-35b-a3b-ud-q4_k_xl.json
+      --host 127.0.0.1 --port ${PORT}'
+
+  "qwen3.8-flash-next-iq3_xxs":
+    name: "Qwen3.8 Flash Next IQ3_XXS (Strata)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /bin/sh -c 'cd ${strata_dir} && exec ${strata_py} ${strata_dir}/serve/server.py
+      --engine strata --config /home/john/.local/share/strata/install/strata-iq3_xxs.json
+      --host 127.0.0.1 --port ${PORT}'
+
+  # MAYA_*_SLOT_KEEP: park conversations in RAM up to the route's cap and write them to disk on SIGTERM so a swap back resumes them.
+  # cmdStop signals only the Maya server (not the whole process group), so it can QUIT its engine cleanly.
+  "qwen4-35b-a3b":
+    name: "Qwen4 35B-A3B UD-Q4_K_XL (Project Maya)"
+    proxy: "http://127.0.0.1:${PORT}"
+    env:
+      - "MAYA_NO_OPEN=1"
+      - "MAYA_Q4_SLOT_KEEP=1"
+      - "MAYA_Q4_SLOT_MIB=4096"
+    cmdStop: kill -TERM ${PID}
+    cmd: >-
+      /bin/sh -c 'cd /home/john/project-maya && exec ${maya}
+      --config /home/john/project-maya/maya-qwen4-ud-q4_k_xl.json --host 127.0.0.1 --port ${PORT}'
+
+  "nemochonk-nano-95b":
+    name: "NemoChonk Nano 95B Maya-M (Project Maya)"
+    proxy: "http://127.0.0.1:${PORT}"
+    env:
+      - "MAYA_NO_OPEN=1"
+      - "MAYA_NC_SLOT_KEEP=1"
+      - "MAYA_NC_SLOT_MIB=4096"
+    cmdStop: kill -TERM ${PID}
+    cmd: >-
+      /bin/sh -c 'cd /home/john/project-maya && exec ${maya}
+      --config /home/john/project-maya/maya-nemochonk-maya-m.json --host 127.0.0.1 --port ${PORT}'
+
+  "deepseek-v4.1-flash-1214":
+    name: "DeepSeek V4.1 Flash 1214 Maya-XS (Project Maya)"
+    proxy: "http://127.0.0.1:${PORT}"
+    env:
+      - "MAYA_NO_OPEN=1"
+      - "MAYA_DS4_SLOT_KEEP=1"
+      - "MAYA_DS4_SLOT_RAM_GB=2"
+      - "MAYA_DS4_UMA_HEADROOM_GIB=2"
+    cmdStop: kill -TERM ${PID}
+    cmd: >-
+      /bin/sh -c 'cd /home/john/project-maya && exec ${maya}
+      --config /home/john/project-maya/maya-deepseek-1214-maya-xs-hip.json --host 127.0.0.1 --port ${PORT}'
+
+  # gufo resolves the installed model ID to its weights, mmproj (GPU vision) and drafters.
+  # --cache-disk keeps conversation prefixes across swaps and restarts.
+  "glimmer-gufo":
+    name: "Muse Glimmer 1.5 30B UD-Q4_K_XL (gufo)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /home/john/.local/bin/gufo serve llm
+      -m ${glimmer_dir}/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+      -i 127.0.0.1 -p ${PORT} -c 262144 --served-model-name ${MODEL_ID}
+      --mmproj ${glimmer_dir}/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
+      --speculative dflash2 --dflash-model ${glimmer_dir}/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+      --cache-disk /home/john/.cache/gufo-swap/glimmer
+
+  # Opt-in: not a warm-selector target, since the larger KV cache uses more memory.
+  "glimmer-gufo-512k":
+    name: "Muse Glimmer 1.5 30B UD-Q4_K_XL (gufo - 512K context)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /home/john/.local/bin/gufo serve llm
+      -m ${glimmer_dir}/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+      -i 127.0.0.1 -p ${PORT} -c 524288 --served-model-name ${MODEL_ID}
+      --mmproj ${glimmer_dir}/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf
+      --speculative dflash2 --dflash-model ${glimmer_dir}/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+      --cache-disk /home/john/.cache/gufo-swap/glimmer-512k
+
+  "qwen4-35b-a3b-gufo":
+    name: "Qwen4 35B-A3B UD-Q4_K_XL (gufo)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /home/john/.local/bin/gufo serve llm -m qwen4-35b-a3b-q4
+      -i 127.0.0.1 -p ${PORT} -c 262144 --served-model-name ${MODEL_ID}
+      --speculative mtp --cache-disk /home/john/.cache/gufo-swap/qwen4
+
+  "inkling-2-mini-gufo":
+    name: "Inkling 2 Mini UD-Q4_K_XL (gufo)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /home/john/.local/bin/gufo serve llm -m inkling-2-mini
+      -i 127.0.0.1 -p ${PORT} -c 262144 --served-model-name ${MODEL_ID}
+      --mmproj /home/john/.local/share/gufo/models/inkling-2-mini/mmproj-BF16.gguf
+      --speculative dflash2 --dflash-model /home/john/.local/share/gufo/models/inkling-2-mini/Inkling-2-Mini-DFlash2-Q4_K_M.gguf
+      --cache-disk /home/john/.cache/gufo-swap/inkling
+
+  # Text-only: with the BF16 vision tower loaded the Q4 runs out of memory. The weights leave ~1.6 GB of RAM,
+  # so the RAM prefix cache is off (no reuse between turns) and the host reserve is cut to 512 MiB.
+  "nemochonk-nano-95b-gufo":
+    name: "NemoChonk Nano 95B UD-Q4_K_XL text-only (gufo)"
+    proxy: "http://127.0.0.1:${PORT}"
+    cmd: >-
+      /home/john/.local/bin/gufo serve llm
+      -m /home/john/.local/share/gufo/models/nemochonk-nano-95b-a7b-q4/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
+      -i 127.0.0.1 -p ${PORT} -c 262144 --served-model-name ${MODEL_ID}
+      --speculative mtp --mtp-model /home/john/.local/share/gufo/models/nemochonk-nano-95b-a7b-q4/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+      --cache-ram-bytes off --cache-ram-reserve-bytes 536870912
+
+  "glimmer-muse":
+    name: "Muse Glimmer 1.5 native-int4 (muse-inference)"
+    proxy: "http://127.0.0.1:${PORT}"
+    useModelName: "glimmer_1_5"
+    filters:
+      setParams:
+        temperature?: 1.0
+        top_p?: 0.95
+        top_k?: 64
+    cmd: >-
+      /bin/sh -c 'cd /home/john/muse-inference && exec /home/john/muse-inference/.venv/bin/muse-inference serve
+      --host 127.0.0.1 --port ${PORT} --context 262144 --concurrency 1'
+
+# Warm selectors use whichever listed model is already ready (or starting) and cold-start the first one otherwise.
+# Split by image support: warm-vision lists only routes with an mmproj, and the text selectors list only text-only routes.
+# Within each, routes with a disk cache (gufo --cache-disk, Maya slot keep) come first, then preferred before fallback.
+# DeepSeek has a disk cache but is the slowest, so it stays last and only in warm-any.
+selectors:
+  "warm-vision":
+    name: "warm text+vision (only fast)"
+    strategy: warm
+    targets:
+      - qwen4-35b-a3b-gufo
+      - inkling-2-mini-gufo
+      - nemochonk-nano-95b
+      - qwen4-35b-a3b
+      - glimmer-gufo
+      - glimmer-unsloth
+
+  "warm-fast":
+    name: "warm text-only (only fast)"
+    strategy: warm
+    targets:
+      - qwen3.8-flash-next-iq3_xxs
+      - glimmer-muse
+      - nemochonk-nano-95b-gufo
+      - qwen4-35b-a3b-ud-q4_k_xl
+
+  "warm-any":
+    name: "warm text-only (any)"
+    strategy: warm
+    targets:
+      - qwen3.8-flash-next-iq3_xxs
+      - glimmer-muse
+      - nemochonk-nano-95b-gufo
+      - qwen4-35b-a3b-ud-q4_k_xl
+      - deepseek-v4.1-flash-1214
