@@ -41,6 +41,67 @@ pub fn inos(path: &assert_fs::fixture::ChildPath) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
+/// directories that may be on another device than the test temp dirs
+pub const SECONDARY_DEVICE_CANDIDATES: &[&str] = &[
+    "/dev/shm",
+    "/run/user",
+    "/var/tmp",
+    "/mnt",
+    "/media",
+    "/Volumes",
+    "/private/var/tmp",
+];
+
+/// Returns a directory on another device than `primary` in which the tests can
+/// create files, or `None` when the host has no second mount (containers do
+/// not necessarily provide one). A test relying on it must record the gate, not
+/// silently skip the case.
+pub fn secondary_device_dir(primary: &std::path::Path) -> Option<std::path::PathBuf> {
+    let primary_dev = fs::metadata(primary).ok()?.dev();
+    SECONDARY_DEVICE_CANDIDATES.iter().find_map(|candidate| {
+        let candidate = std::path::Path::new(candidate);
+        let metadata = match fs::metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(_) => return None,
+        };
+        if !metadata.is_dir() || metadata.dev() == primary_dev {
+            return None;
+        }
+        // the tests must be able to create files there
+        let probe = candidate.join(format!("hld-probe-{}", std::process::id()));
+        if fs::create_dir(&probe).is_err() {
+            return None;
+        }
+        let _ = fs::remove_dir(&probe);
+        Some(candidate.to_path_buf())
+    })
+}
+
+/// Records that a test case was gated (probed, but not exercisable on this
+/// host), on stderr and next to the test binary, so a gated run leaves a trace.
+pub fn record_test_gate(case: &str, reason: &str) {
+    eprintln!("{case}: GATED - {reason}");
+    write_gate_file(case, &format!("{case}: GATED - {reason}\n"));
+}
+
+/// Removes the record of a previously gated case that this run could exercise.
+pub fn clear_test_gate(case: &str) {
+    write_gate_file(case, "");
+}
+
+fn write_gate_file(case: &str, content: &str) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else { return };
+    let file = dir.join(format!("hld-gate-{case}.txt"));
+    if content.is_empty() {
+        let _ = fs::remove_file(file);
+    } else {
+        let _ = fs::write(file, content);
+    }
+}
+
 #[macro_export]
 macro_rules! cargo_bin {
     ( $name:expr ) => {

@@ -194,14 +194,17 @@ fn update_cache(config: &Config, paths: &[PathBuf]) -> Result<HashMap<PathBuf, H
     Ok(new_digests)
 }
 
-/// find the duplicated files and replace them with hardlinks
+/// find the duplicated files and replace them with links
 pub fn hardlink_deduplicate(config: &Config, paths: &[PathBuf], caches: &[PathBuf]) -> Result<()> {
     let dups = find_file_duplicates(config, paths, caches)?;
     let mut dedup_size: u64 = 0;
     let mut dedup_files: usize = 0;
     for dup in dups {
-        dedup_size += file_hardlinks(config, dup[0], &dup[1..])?;
-        dedup_files += dup.len() - 1;
+        // only the links actually performed - or that would be performed in a
+        // dry run - are accounted for
+        let (size, files) = file_hardlinks(config, dup[0], &dup[1..])?;
+        dedup_size += size;
+        dedup_files += files;
     }
     debug!("{dedup_size} bytes saved");
     debug!("{dedup_files} files deduplicated");
@@ -213,11 +216,24 @@ pub fn hardlink_deduplicate(config: &Config, paths: &[PathBuf], caches: &[PathBu
     Ok(())
 }
 
-fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Result<u64> {
+/// link the `hardlinks` files to `path`. Returns the number of bytes saved and
+/// the number of links performed - or that would be performed in a dry run.
+/// Each link is accounted for with the size of `path`, the source of the link
+/// (the first duplicate found, which is authoritative for the group): it is the
+/// file whose space is shared. Candidates already pointing to the same inode,
+/// or on another device, are skipped and accounted for as zero.
+fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Result<(u64, usize)> {
     let metadata = fs::metadata(path).path_ctx(path)?;
     let inode = inos_m(&metadata);
+    let mut saved_bytes: u64 = 0;
+    let mut linked_files: usize = 0;
     for hardlink in hardlinks {
-        let hinode = inos(hardlink)?;
+        // one stat per candidate link: it provides both the inode used for
+        // the classification below and, for the strategies creating a new
+        // inode, the attributes to restore. In a dry run, no attribute
+        // restore is done, so no extra stat is needed either
+        let link_metadata = fs::metadata(hardlink).path_ctx(hardlink)?;
+        let hinode = inos_m(&link_metadata);
         if hinode != inode && hinode.0 == inode.0 {
             debug!(
                 "{}ing {} and {}",
@@ -225,7 +241,6 @@ fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Resul
                 path.display(),
                 hardlink.display(),
             );
-            let dest_metadata = fs::metadata(hardlink).path_ctx(hardlink)?;
             if !config.dry_run {
                 std::fs::remove_file(hardlink).path_ctx(hardlink)?;
                 match config.strategy {
@@ -233,8 +248,20 @@ fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Resul
                     Strategy::HardLink => fs::hard_link(path, hardlink).path_ctx(path)?,
                     Strategy::RefLink => reflink_copy::reflink(path, hardlink).path_ctx(path)?,
                 }
-                restore_file_attributes(hardlink, &dest_metadata)?;
+                // Attribute policy: with HardLink, the link shares the inode
+                // of `path` (the first duplicate found), which is authoritative
+                // for the file attributes. Restoring the attributes of the
+                // removed duplicate would rewrite them on the source file
+                // itself, so it is skipped. With SymLink and RefLink, a new
+                // inode is created and the attributes of the removed duplicate
+                // are restored (note that fs::set_permissions follows symlinks,
+                // while set_symlink_file_times does not).
+                if config.strategy != Strategy::HardLink {
+                    restore_file_attributes(hardlink, &link_metadata)?;
+                }
             }
+            saved_bytes += metadata.len();
+            linked_files += 1;
         } else {
             debug!(
                 "{} and {} are already {}ed",
@@ -244,7 +271,7 @@ fn file_hardlinks(config: &Config, path: &Path, hardlinks: &[&PathBuf]) -> Resul
             );
         }
     }
-    Ok(metadata.len() * hardlinks.len() as u64)
+    Ok((saved_bytes, linked_files))
 }
 
 fn restore_file_attributes(path: &Path, metadata: &fs::Metadata) -> Result<()> {
@@ -280,11 +307,7 @@ pub fn glob_to_files(globs: &[String]) -> Result<Vec<PathBuf>> {
     Ok(res)
 }
 
-/// returns the inodes of the partition and of the file
-fn inos(path: &Path) -> Result<(u64, u64)> {
-    Ok(inos_m(&fs::metadata(path).path_ctx(path)?))
-}
-
+/// returns the inodes of the partition and of the file, from its metadata
 fn inos_m(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }

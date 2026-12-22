@@ -4,6 +4,7 @@ mod common;
 use crate::common::*;
 use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
+use filetime::FileTime;
 use lipsum::lipsum;
 use predicates::prelude::predicate::path::*;
 use predicates::prelude::predicate::str::*;
@@ -11,6 +12,7 @@ use predicates::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::fs::Permissions;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -361,8 +363,12 @@ fn no_cache_globs_does_not_create_cache_dir_or_lock() {
 #[test]
 fn clear_cache_without_cache_globs_preserves_existing_behaviour() {
     let tmp = assert_fs::TempDir::new().unwrap();
+    // Two same-size files: with the size filter, a lone unique-size file
+    // is never hashed, so a digest must be computed for the assertion below.
     let foo = tmp.child("foo.txt");
     foo.write_str(&lipsum(100)).unwrap();
+    let bar = tmp.child("bar.txt");
+    bar.write_str(&lipsum(100)).unwrap();
 
     let cache_dir = assert_fs::TempDir::new().unwrap();
     let cache_path = cache_dir.child("digests");
@@ -484,8 +490,12 @@ fn no_cache_globs_dry_run_preserves_cache_and_reports_same_count() {
 #[test]
 fn no_cache_globs_skips_corrupt_cache_without_deserialising() {
     let tmp = assert_fs::TempDir::new().unwrap();
+    // Two same-size files: with the size filter, a lone unique-size file
+    // is never hashed, so a digest must be computed for the assertion below.
     let foo = tmp.child("foo.txt");
     foo.write_str(&lipsum(100)).unwrap();
+    let bar = tmp.child("bar.txt");
+    bar.write_str(&lipsum(100)).unwrap();
 
     let cache_dir = assert_fs::TempDir::new().unwrap();
     let cache_path = cache_dir.child("digests");
@@ -962,4 +972,267 @@ fn unreadable_unique_size_file_is_skipped() {
             contains("0 B saved in the deduplication of 0 files")
                 .and(contains("computing digest").not()),
         );
+}
+
+#[test]
+fn no_saving_for_already_linked_files() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir: bar and baz are already hardlinks of foo
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    let baz = tmp.child("baz.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(foo.path(), bar.path()).unwrap();
+    fs::hard_link(foo.path(), baz.path()).unwrap();
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_eq!(inos(&foo), inos(&baz));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_eq!(inos(&foo), inos(&baz));
+}
+
+#[test]
+fn re_run_reports_no_saving() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&foo), inos(&bar));
+
+    // the second run has nothing left to link
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains("0 B saved in the deduplication of 0 files"));
+
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn dryrun_reports_would_be_linked() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    let baz = tmp.child("baz.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+    baz.write_str(&lorem_ipsum).unwrap();
+
+    hld!(tmp.child("*.txt"), "--dry-run")
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 2 files",
+            pretty_bytes::converter::convert(2.0 * lorem_ipsum.len() as f64)
+        )));
+
+    assert_ne!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&baz));
+    assert_ne!(inos(&bar), inos(&baz));
+}
+
+#[test]
+fn dryrun_skips_already_linked() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir: bar is already a hardlink of foo, baz is not
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    let baz = tmp.child("baz.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    fs::hard_link(foo.path(), bar.path()).unwrap();
+    baz.write_str(&lorem_ipsum).unwrap();
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&baz));
+
+    hld!(tmp.child("*.txt"), "--dry-run")
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&foo), inos(&bar));
+    assert_ne!(inos(&foo), inos(&baz));
+}
+
+#[test]
+fn hardlink_run_keeps_source_attributes() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir. aaa sorts first, so it is the source of the link
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let src = tmp.child("aaa.txt");
+    let dup = tmp.child("zzz.txt");
+    src.write_str(&lorem_ipsum).unwrap();
+    dup.write_str(&lorem_ipsum).unwrap();
+
+    fs::set_permissions(src.path(), Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(dup.path(), Permissions::from_mode(0o644)).unwrap();
+    filetime::set_file_mtime(src.path(), FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+    filetime::set_file_mtime(dup.path(), FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+
+    hld!(tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    assert_eq!(inos(&src), inos(&dup));
+
+    // the source (dup[0]) is authoritative: its mtime and mode are untouched,
+    // and the hardlink shares them
+    let src_metadata = fs::metadata(src.path()).unwrap();
+    let dup_metadata = fs::metadata(dup.path()).unwrap();
+    assert_eq!(src_metadata.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(src_metadata.mtime(), 1_600_000_000);
+    assert_eq!(dup_metadata.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(dup_metadata.mtime(), 1_600_000_000);
+}
+
+#[test]
+fn symlink_run_restores_link_attributes() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir. aaa sorts first, so it is the source of the link
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let src = tmp.child("aaa.txt");
+    let dup = tmp.child("zzz.txt");
+    src.write_str(&lorem_ipsum).unwrap();
+    dup.write_str(&lorem_ipsum).unwrap();
+
+    fs::set_permissions(src.path(), Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(dup.path(), Permissions::from_mode(0o644)).unwrap();
+    filetime::set_file_mtime(src.path(), FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+    filetime::set_file_mtime(dup.path(), FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+
+    hld!(tmp.child("*.txt"), "--strategy", "symlink")
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    // zzz is a new inode: a symlink to aaa, and the symlink strategy keeps the
+    // attribute restore, unlike the hardlink one
+    let link_metadata = fs::symlink_metadata(dup.path()).unwrap();
+    assert!(link_metadata.file_type().is_symlink());
+    assert_ne!(link_metadata.ino(), fs::metadata(src.path()).unwrap().ino());
+
+    // the timestamps of the replaced file are restored on the new inode
+    // (set_symlink_file_times does not follow the link)
+    assert_eq!(link_metadata.mtime(), 1_700_000_000);
+    assert_eq!(fs::metadata(src.path()).unwrap().mtime(), 1_600_000_000);
+
+    // its mode is restored too, through the link: fs::set_permissions follows
+    // symlinks, so it is set on the target
+    assert_eq!(
+        fs::metadata(dup.path()).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(src.path()).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+
+    assert_eq!(fs::read_to_string(dup.path()).unwrap(), lorem_ipsum);
+}
+
+#[test]
+fn cross_device_duplicate_counts_zero() {
+    let _cache_dir = setup_cache_dir();
+    let lorem_ipsum = lipsum(100);
+    // set up the test dir: two duplicates on the device of the temp dir
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let local1 = tmp.child("a1.txt");
+    let local2 = tmp.child("a2.txt");
+    local1.write_str(&lorem_ipsum).unwrap();
+    local2.write_str(&lorem_ipsum).unwrap();
+
+    // runtime gate: a host or container with a single mount cannot provide a
+    // second device. The gate is recorded, not silently skipped.
+    let Some(secondary) = secondary_device_dir(tmp.path()) else {
+        record_test_gate(
+            "cross_device_duplicate_counts_zero",
+            &format!(
+                "no writable directory on another device than {} among {:?}",
+                tmp.path().display(),
+                SECONDARY_DEVICE_CANDIDATES,
+            ),
+        );
+        return;
+    };
+    clear_test_gate("cross_device_duplicate_counts_zero");
+
+    // two more duplicates on the other device
+    let other = assert_fs::TempDir::new_in(&secondary).unwrap();
+    let remote1 = other.child("b1.txt");
+    let remote2 = other.child("b2.txt");
+    remote1.write_str(&lorem_ipsum).unwrap();
+    remote2.write_str(&lorem_ipsum).unwrap();
+
+    assert_ne!(inos(&local1).0, inos(&remote1).0);
+
+    // whichever duplicate is found first, exactly one other member of the group
+    // shares its device. The members on the other device must account for
+    // nothing: 1 file and one copy of its size, not 3 files and 3 copies
+    hld!(tmp.child("*.txt"), other.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(contains(format!(
+            "{} saved in the deduplication of 1 files",
+            pretty_bytes::converter::convert(lorem_ipsum.len() as f64)
+        )));
+
+    // exactly one of the two same-device pairs was linked...
+    assert_ne!(
+        inos(&local1) == inos(&local2),
+        inos(&remote1) == inos(&remote2)
+    );
+    // ... and no link crosses devices
+    assert_ne!(inos(&local1), inos(&remote1));
+    assert_ne!(inos(&local1), inos(&remote2));
+    assert_ne!(inos(&local2), inos(&remote1));
+    assert_ne!(inos(&local2), inos(&remote2));
+
+    // all four files are still there, still regular files, with their content
+    for file in [&local1, &local2, &remote1, &remote2] {
+        assert!(fs::symlink_metadata(file.path())
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(fs::read_to_string(file.path()).unwrap(), lorem_ipsum);
+    }
 }
