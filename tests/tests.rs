@@ -363,8 +363,12 @@ fn no_cache_globs_does_not_create_cache_dir_or_lock() {
 #[test]
 fn clear_cache_without_cache_globs_preserves_existing_behaviour() {
     let tmp = assert_fs::TempDir::new().unwrap();
+    // Two same-size files: with the size filter, a lone unique-size file
+    // is never hashed, so a digest must be computed for the assertion below.
     let foo = tmp.child("foo.txt");
     foo.write_str(&lipsum(100)).unwrap();
+    let bar = tmp.child("bar.txt");
+    bar.write_str(&lipsum(100)).unwrap();
 
     let cache_dir = assert_fs::TempDir::new().unwrap();
     let cache_path = cache_dir.child("digests");
@@ -486,8 +490,12 @@ fn no_cache_globs_dry_run_preserves_cache_and_reports_same_count() {
 #[test]
 fn no_cache_globs_skips_corrupt_cache_without_deserialising() {
     let tmp = assert_fs::TempDir::new().unwrap();
+    // Two same-size files: with the size filter, a lone unique-size file
+    // is never hashed, so a digest must be computed for the assertion below.
     let foo = tmp.child("foo.txt");
     foo.write_str(&lipsum(100)).unwrap();
+    let bar = tmp.child("bar.txt");
+    bar.write_str(&lipsum(100)).unwrap();
 
     let cache_dir = assert_fs::TempDir::new().unwrap();
     let cache_path = cache_dir.child("digests");
