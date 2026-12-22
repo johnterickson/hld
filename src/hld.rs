@@ -14,7 +14,6 @@ use std::os::unix::fs as ufs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::vec::Vec;
 
 /// compute the digest of a file
@@ -42,38 +41,72 @@ fn find_file_duplicates<'a>(
     paths: &'a [PathBuf],
     caches: &'a [PathBuf],
 ) -> Result<Vec<Vec<&'a PathBuf>>> {
-    // compute a map of the digests to the path with that digest
-    let ino_map = Mutex::new(HashMap::new());
     let cache = update_cache(config, caches)?;
 
     // get some metadata and filter out the empty files
-    let mut path_inos: Vec<(&'a PathBuf, (u64, u64))> = Vec::new();
+    let mut path_inos: Vec<(&'a PathBuf, (u64, u64), u64)> = Vec::new();
     for path in chain(caches, paths) {
         let metadata = fs::metadata(path).path_ctx(path)?;
         if metadata.len() > 0 {
-            path_inos.push((path, inos_m(&metadata)));
+            path_inos.push((path, inos_m(&metadata), metadata.len()));
         }
     }
 
-    // compute the digests
-    let digests = path_inos
+    // Group paths by inode, preserving first-occurrence order.
+    let mut groups: Vec<((u64, u64), u64, Vec<&'a PathBuf>)> = Vec::new();
+    let mut group_index: HashMap<(u64, u64), usize> = HashMap::new();
+    for &(path, inode, size) in &path_inos {
+        if let Some(&index) = group_index.get(&inode) {
+            groups[index].2.push(path);
+        } else {
+            group_index.insert(inode, groups.len());
+            groups.push((inode, size, vec![path]));
+        }
+    }
+
+    // Only inodes sharing a size with at least one other distinct
+    // inode can have a duplicate; unique sizes need no digest.
+    // Skip semantic: a size belonging to a single distinct inode is
+    // never opened or hashed, so an unreadable file with a unique
+    // size no longer errors (it is simply not a duplicate candidate).
+    let mut size_counts: HashMap<u64, usize> = HashMap::new();
+    for (_, size, _) in &groups {
+        *size_counts.entry(*size).or_default() += 1;
+    }
+    let candidate_groups: Vec<((u64, u64), Vec<&'a PathBuf>)> = groups
+        .into_iter()
+        .filter(|(_, size, _)| size_counts[size] >= 2)
+        .map(|(inode, _, paths)| (inode, paths))
+        .collect();
+
+    // Hash one representative per candidate inode group, reusing a
+    // cached digest from any path in the group when available.
+    let group_digests = candidate_groups
         .par_iter()
-        .map(|(path, inode)| -> Result<(&'a PathBuf, Hash)> {
-            let ino_digest: Option<Hash> = ino_map.lock().unwrap().get(inode).copied();
-            let digest = if let Some(digest) = ino_digest {
-                digest
-            } else {
-                let digest = if let Some(digest) = cache.get(*path) {
-                    *digest
-                } else {
-                    file_digest(path)?
-                };
-                ino_map.lock().unwrap().insert(*inode, digest);
-                digest
-            };
-            Ok((path, digest))
+        .map(|(_, paths)| -> Result<Hash> {
+            match paths.iter().find_map(|path| cache.get(*path).copied()) {
+                Some(digest) => Ok(digest),
+                None => file_digest(paths[0]),
+            }
         })
-        .collect::<Result<Vec<(&'a PathBuf, Hash)>>>()?;
+        .collect::<Result<Vec<Hash>>>()?;
+
+    // Emit digests in `path_inos` (chain(caches, paths)) order,
+    // looking each path's digest up by inode, rather than expanding
+    // group by group. This preserves the original path order (and
+    // hence which path is `dup[0]`) even when hardlinks interleave
+    // with other inodes.
+    let inode_digests: HashMap<(u64, u64), Hash> = candidate_groups
+        .iter()
+        .map(|(inode, _)| *inode)
+        .zip(group_digests)
+        .collect();
+    let mut digests: Vec<(&'a PathBuf, Hash)> = Vec::new();
+    for (path, inode, _) in &path_inos {
+        if let Some(digest) = inode_digests.get(inode) {
+            digests.push((*path, *digest));
+        }
+    }
 
     // merge the digests in a hashmap
     let mut res = hashmap! {};

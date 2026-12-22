@@ -32,6 +32,11 @@ Because of its caching feature, it is an efficient way to deduplicate files
 that might have been copied by some automated process — for example a maven
 build.
 
+Only files whose size is shared by at least one other distinct inode are
+opened and hashed. A size belonging to a single distinct inode is never
+opened or hashed, so an unreadable file with a unique size no longer
+produces an error — it simply cannot be a duplicate.
+
 Usage
 -----
 

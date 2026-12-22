@@ -110,16 +110,20 @@ fn unreadable_file() {
     // set up the test dir
     let tmp = assert_fs::TempDir::new().unwrap();
     let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
     foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
 
-    fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
+    // Same size as foo, so bar is a hash candidate and the
+    // permission error must still propagate.
+    fs::set_permissions(bar.path(), Permissions::from_mode(0o000)).unwrap();
 
-    hld!(foo)
+    hld!(tmp.child("*.txt"))
         .failure()
         .stdout(is_empty())
         .stderr(contains(format!(
             "error: {}: Permission denied (os error 13)",
-            foo.path().display()
+            bar.path().display()
         )));
 }
 
@@ -343,4 +347,397 @@ fn symlinking() {
         fs::read_link(foo.path()).unwrap_or(foo.path().to_path_buf()),
         fs::read_link(bar.path()).unwrap_or(bar.path().to_path_buf())
     );
+}
+
+#[test]
+fn unique_sizes_are_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("a.txt").write_str("x").unwrap();
+    tmp.child("b.txt").write_str("yy").unwrap();
+    tmp.child("c.txt").write_str("zzz").unwrap();
+    tmp.child("d.txt").write_str("wwww").unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("computing digest").not()),
+        );
+}
+
+#[test]
+fn only_size_colliding_files_are_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let unique_small = tmp.child("a.txt");
+    let dup1 = tmp.child("b.txt");
+    let dup2 = tmp.child("c.txt");
+    let unique_large = tmp.child("d.txt");
+    unique_small.write_str("x").unwrap();
+    dup1.write_str("duplicate content").unwrap();
+    dup2.write_str("duplicate content").unwrap();
+    unique_large
+        .write_str("a much longer unique file content")
+        .unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains(format!(
+                "{} saved in the deduplication of 1 files",
+                pretty_bytes::converter::convert("duplicate content".len() as f64)
+            ))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                dup1.path().display()
+            )))
+            .and(contains(format!(
+                "debug: computing digest of {}",
+                dup2.path().display()
+            )))
+            .and(
+                contains(format!(
+                    "debug: computing digest of {}",
+                    unique_small.path().display()
+                ))
+                .not(),
+            )
+            .and(
+                contains(format!(
+                    "debug: computing digest of {}",
+                    unique_large.path().display()
+                ))
+                .not(),
+            ),
+        );
+
+    assert_eq!(inos(&dup1), inos(&dup2));
+    assert_ne!(inos(&unique_small), inos(&dup1));
+    assert_ne!(inos(&unique_large), inos(&dup1));
+}
+
+#[test]
+fn same_size_different_content_is_not_deduplicated() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str("aaaa").unwrap();
+    bar.write_str("bbbb").unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains(format!(
+                    "debug: computing digest of {}",
+                    foo.path().display()
+                )))
+                .and(contains(format!(
+                    "debug: computing digest of {}",
+                    bar.path().display()
+                ))),
+        );
+
+    assert_ne!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn hardlink_farm_is_hashed_once_per_inode() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let first = tmp.child("a.txt");
+    let second = tmp.child("b.txt");
+    let third = tmp.child("c.txt");
+    let other = tmp.child("d.txt");
+    first.write_str("farm content").unwrap();
+    fs::hard_link(first.path(), second.path()).unwrap();
+    fs::hard_link(first.path(), third.path()).unwrap();
+    other.write_str("farm content").unwrap();
+
+    assert_eq!(inos(&first), inos(&second));
+    assert_eq!(inos(&first), inos(&third));
+    assert_ne!(inos(&first), inos(&other));
+
+    let output = hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    // One digest for the farm inode (its first path) and one for
+    // the distinct duplicate inode; never for b.txt or c.txt.
+    assert_eq!(stderr.matches("computing digest").count(), 2, "{stderr}");
+    assert!(stderr.contains(&format!(
+        "debug: computing digest of {}",
+        first.path().display()
+    )));
+    assert!(stderr.contains(&format!(
+        "debug: computing digest of {}",
+        other.path().display()
+    )));
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        second.path().display()
+    )));
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        third.path().display()
+    )));
+
+    assert_eq!(inos(&first), inos(&other));
+    assert_eq!(inos(&second), inos(&other));
+    assert_eq!(inos(&third), inos(&other));
+    assert!(stderr.contains(&format!(
+        "debug: hardlinking {} and {}",
+        first.path().display(),
+        other.path().display()
+    )));
+}
+
+#[test]
+fn hardlink_farm_alone_is_not_hashed() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let first = tmp.child("a.txt");
+    let second = tmp.child("b.txt");
+    first.write_str("farm content").unwrap();
+    fs::hard_link(first.path(), second.path()).unwrap();
+
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("computing digest").not()),
+        );
+
+    assert_eq!(inos(&first), inos(&second));
+}
+
+#[test]
+fn interleaved_hardlinks_preserve_chain_order() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    // A1 (cache-first), B1 and A2 all share a digest; A1 and A2 are
+    // the same inode, B1 is a distinct inode. Chain order is
+    // A1, B1, A2, so dup[0] must be A1 and the hardlinking log must
+    // link A1-B1 before A1-A2 (not group-major A1-A2, A1-B1).
+    let a1 = tmp.child("a.txt");
+    let b1 = tmp.child("b.txt");
+    let a2 = tmp.child("z.txt");
+    a1.write_str("interleaved content").unwrap();
+    b1.write_str("interleaved content").unwrap();
+    fs::hard_link(a1.path(), a2.path()).unwrap();
+
+    assert_eq!(inos(&a1), inos(&a2));
+    assert_ne!(inos(&a1), inos(&b1));
+
+    let output = hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        a1,
+        "--cache-path",
+        cache_path,
+        b1,
+        a2
+    )
+    .success()
+    .stdout(is_empty())
+    .get_output()
+    .clone();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let first_link = format!(
+        "debug: hardlinking {} and {}",
+        a1.path().display(),
+        b1.path().display()
+    );
+    // A2 is already a hardlink to A1, so it logs as such rather
+    // than being hardlinked again; its position still pins dup[2].
+    let second_link = format!(
+        "debug: {} and {} are already hardlinked",
+        a1.path().display(),
+        a2.path().display()
+    );
+    let first_pos = stderr
+        .find(&first_link)
+        .unwrap_or_else(|| panic!("expected {first_link:?} in stderr:\n{stderr}"));
+    let second_pos = stderr
+        .find(&second_link)
+        .unwrap_or_else(|| panic!("expected {second_link:?} in stderr:\n{stderr}"));
+    assert!(
+        first_pos < second_pos,
+        "dup order must be A1, B1, A2:\n{stderr}"
+    );
+    // The second hardlink of the farm inode is never hashed.
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        a2.path().display()
+    )));
+
+    assert_eq!(inos(&a1), inos(&b1));
+    assert_eq!(inos(&a1), inos(&a2));
+}
+
+#[test]
+fn unique_size_cache_path_is_still_hashed() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let foo = tmp.child("foo.txt");
+    foo.write_str("unique cache content").unwrap();
+
+    cache_path.assert(missing());
+
+    // A lone -c path has a unique size, so the dedup pass skips it,
+    // but update_cache must still hash it and warm the cache.
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        foo,
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(
+        contains(format!(
+            "debug: computing digest of {}",
+            foo.path().display()
+        ))
+        .and(contains("debug: saving updated cache"))
+        .and(contains("0 B saved in the deduplication of 0 files")),
+    );
+
+    cache_path.assert(exists());
+}
+
+#[test]
+fn cached_non_first_hardlink_serves_group_from_cache() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let first = tmp.child("a.txt");
+    let second = tmp.child("b.txt");
+    let other = tmp.child("c.txt");
+    first.write_str("cached farm content").unwrap();
+    fs::hard_link(first.path(), second.path()).unwrap();
+    other.write_str("cached farm content").unwrap();
+
+    assert_eq!(inos(&first), inos(&second));
+    assert_ne!(inos(&first), inos(&other));
+
+    // Warm the cache from the non-first hardlink only.
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        second,
+        "--cache-path",
+        cache_path
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(contains(format!(
+        "debug: computing digest of {}",
+        second.path().display()
+    )));
+
+    let output = hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        second,
+        "--cache-path",
+        cache_path,
+        first,
+        other
+    )
+    .success()
+    .stdout(is_empty())
+    .get_output()
+    .clone();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    // The farm group is served from the cached digest of `second`:
+    // neither hardlink is hashed again; only the distinct inode is.
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        first.path().display()
+    )));
+    assert!(!stderr.contains(&format!(
+        "debug: computing digest of {}",
+        second.path().display()
+    )));
+    assert!(stderr.contains(&format!(
+        "debug: computing digest of {}",
+        other.path().display()
+    )));
+    assert_eq!(stderr.matches("computing digest").count(), 1, "{stderr}");
+
+    assert_eq!(inos(&first), inos(&other));
+    assert_eq!(inos(&second), inos(&other));
+}
+
+#[test]
+fn cache_path_can_be_dup_first() {
+    let lorem_ipsum = lipsum(100);
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let cache_dir = assert_fs::TempDir::new().unwrap();
+    let cache_path = cache_dir.child("digests");
+    let foo = tmp.child("foo.txt");
+    let bar = tmp.child("bar.txt");
+    foo.write_str(&lorem_ipsum).unwrap();
+    bar.write_str(&lorem_ipsum).unwrap();
+
+    assert_ne!(inos(&foo), inos(&bar));
+
+    // Caches are chained before paths, so foo is dup[0] and bar is
+    // hardlinked to it, even though bar is the only raw glob.
+    hld!(
+        "--log-level",
+        "debug",
+        "--cache",
+        foo,
+        "--cache-path",
+        cache_path,
+        bar
+    )
+    .success()
+    .stdout(is_empty())
+    .stderr(contains(format!(
+        "debug: hardlinking {} and {}",
+        foo.path().display(),
+        bar.path().display()
+    )));
+
+    assert_eq!(inos(&foo), inos(&bar));
+}
+
+#[test]
+fn unreadable_unique_size_file_is_skipped() {
+    let _cache_dir = setup_cache_dir();
+    let tmp = assert_fs::TempDir::new().unwrap();
+    let foo = tmp.child("foo.txt");
+    foo.write_str("unique unreadable content").unwrap();
+    fs::set_permissions(foo.path(), Permissions::from_mode(0o000)).unwrap();
+
+    // A single distinct inode owns this size, so the file is never
+    // opened or hashed and the permission error does not surface.
+    hld!("--log-level", "debug", tmp.child("*.txt"))
+        .success()
+        .stdout(is_empty())
+        .stderr(
+            contains("0 B saved in the deduplication of 0 files")
+                .and(contains("computing digest").not()),
+        );
 }
